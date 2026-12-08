@@ -315,10 +315,40 @@ feed:
   # Та же подписка в Telegram Stars (мгновенно, без чека); 0 — выключить.
   price_stars: 100
   # HTTPS-адрес Mini App (miniapp.py за Tailscale Funnel). Пусто — без приложения.
-  miniapp_url: "https://debian-2.tail4f778c.ts.net/olx/"
+  miniapp_url: "https://homeserver.tail4f778c.ts.net/olx/"
   # Прокси для запросов к OLX, если начнёт банить: "http://user:pass@host:port".
   proxy: ""
   # Показывается по /status и когда доступ закончился. HTML-разметка Telegram.
   # Настоящие реквизиты задавайте в .env строкой FEED_PAYMENT_TEXT (перенос
   # строки — \n): она важнее этого значения, и номер не попадёт на GitHub.
   payment_text: "Подписка платная. Напишите владельцу бота, чтобы продлить доступ."
+
+# Аналитический контур: отдельный сервис и база. Не мешает боту: watcher
+# работает как раньше, а сборщик копит сырую историю для будущих отчётов.
+analytics:
+  enabled: true
+  db_path: "data/analytics.sqlite3"
+  # Общий потолок запросов к OLX на весь контур: 20/мин — это до 28 800 в
+  # сутки, фактический расход ограничен настройками сборщика ниже.
+  budget:
+    per_minute: 20
+    burst: 5
+  # Просмотры — публичный GraphQL OLX, снимаем пачками по 100.
+  pageviews:
+    enabled: true
+    batch_size: 100
+    every_hours: 8
+  # Поток новинок: листаем, пока не встретили known_streak известных подряд.
+  collector:
+    max_pages: 3
+    known_streak: 25
+    max_details_per_run: 100
+    new_every_seconds: 600
+    views_max_per_run: 2000
+  # Пока только видеокарты по всему Казахстану. Остальные категории
+  # добавляются своими search_url без изменения кода.
+  categories:
+    - id: "gpu"
+      name: "Видеокарты"
+      enabled: true
+      search_url: "https://www.olx.kz/elektronika/kompyutery-i-komplektuyuschie/komplektuyuschie-i-aksesuary/videokarty/"
