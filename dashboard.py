@@ -139,7 +139,7 @@ NAV = [
                          ("/gpu/today", "🆕", "За сегодня"), ("/gpu/mining", "⛏", "Майнинговые"),
                          ("/gpu/market", "📈", "Рынок"), ("/gpu/all", "📋", "Все объявления")]),
     ("📊 Аналитика", [("/analytics", "📈", "Рынок"), ("/analytics/queue", "🗂", "Очередь проверки"),
-                      ("/analytics/quality", "🎯", "Качество данных")]),
+                      ("/analytics/quality", "🎯", "Качество данных"), ("/analytics/settings", "⚙", "Настройки сбора")]),
 ]
 
 
@@ -966,6 +966,19 @@ def analytics_overview():
     if period_key not in ANALYTICS_PERIODS:
         period_key = "30"
     days = ANALYTICS_PERIODS[period_key]
+    region = request.args.get("region", "").strip()
+    query = request.args.get("q", "").strip()
+    valid_regions = [r[0] for r in con.execute(
+        "SELECT DISTINCT region FROM market_daily WHERE group_key=? AND region != '' ORDER BY region",
+        (f"cat:{cat}",),
+    ).fetchall()]
+    if region not in valid_regions:
+        region = ""
+
+    def qs(**over):
+        params = {"cat": cat, "period": period_key, "region": region, "q": query}
+        params.update(over)
+        return urlencode({k: v for k, v in params.items() if v not in ("", None)})
     now = time.time()
     day_ago = now - 86400
 
@@ -985,19 +998,24 @@ def analytics_overview():
         if table_exists(con, "archived_ids") else 0
 
     chips = "".join(
-        f"<a href='/analytics?{urlencode({'cat': c, 'period': period_key})}' "
+        f"<a href='/analytics?{qs(cat=c)}' "
         f"class='{'on' if c == cat else ''}'>{escape(name)}</a>"
         for c, name in ANALYTICS_CATEGORIES)
     period_chips = "".join(
-        f"<a href='/analytics?{urlencode({'cat': cat, 'period': p})}' "
+        f"<a href='/analytics?{qs(period=p)}' "
         f"class='{'on' if p == period_key else ''}'>"
         f"{'Всё время' if p == 'all' else p + ' дн.'}</a>"
         for p in ANALYTICS_PERIODS)
+    region_chips = (
+        f"<a href='/analytics?{qs(region='')}' class='{'on' if not region else ''}'>Весь Казахстан</a>"
+        + "".join(
+            f"<a href='/analytics?{qs(region=r)}' class='{'on' if r == region else ''}'>{escape(r)}</a>"
+            for r in valid_regions))
 
     # Дневные агрегаты выбранной категории (market_daily хранится в Live постоянно)
     series_sql = ("SELECT day, median_price, active_n FROM market_daily "
-                  "WHERE group_key=? AND region=''")
-    series_params: list = [f"cat:{cat}"]
+                  "WHERE group_key=? AND region=?")
+    series_params: list = [f"cat:{cat}", region]
     if days:
         series_sql += " AND day>=date('now', ?)"
         series_params.append(f"-{days} days")
@@ -1017,10 +1035,12 @@ def analytics_overview():
                 ORDER BY md.day DESC LIMIT 1) median_price
         FROM ads a
         WHERE a.decision='accepted' AND a.status='active' AND a.group_key LIKE ?
+          AND (? = '' OR a.region = ?)
+          AND (? = '' OR a.group_key LIKE ?)
         GROUP BY a.group_key
         ORDER BY cnt DESC LIMIT 30
         """,
-        (latest_day, f"{cat}/%"),
+        (latest_day, f"{cat}/%", region, region, query, f"%{query}%"),
     ).fetchall() if latest_day else []
 
     region_rows = con.execute(
@@ -1053,6 +1073,13 @@ def analytics_overview():
         f"</div>"
         f"<div class=toolbar style='margin-top:14px'><div class='chips'>{chips}</div></div>"
         f"<div class=toolbar><div class='chips'>{period_chips}</div></div>"
+        f"<div class=toolbar><div class='chips'>{region_chips}</div></div>"
+        f"<div class=toolbar><form class=inline method=get action='/analytics'>"
+        f"<input type=hidden name=cat value='{escape(cat, quote=True)}'>"
+        f"<input type=hidden name=period value='{escape(period_key, quote=True)}'>"
+        f"<input type=hidden name=region value='{escape(region, quote=True)}'>"
+        f"<input name=q value='{escape(query, quote=True)}' placeholder='группа: rtx3060…' style='width:240px'>"
+        f"<button>Найти группу</button></form></div>"
         f"<div class='grid g2' style='margin-top:12px'>"
         f"{chart('Медианная цена, ₸', median_points, 'line', 'money', dict(ANALYTICS_CATEGORIES)[cat])}"
         f"{chart('Активных объявлений', active_points, 'line', '', dict(ANALYTICS_CATEGORIES)[cat])}"
@@ -1233,6 +1260,102 @@ def analytics_quality():
         ["Решение", "#Объявлений"], lines.splitlines() or [lines], "Пока пусто")
     return layout("Аналитика: качество данных", "/analytics/quality", body,
                   "Аудит 1–2% accepted/rejected: точность принятых и доля ложных отказов.")
+
+
+SETTINGS_FIELDS = [
+    # key, подпись, min, max, шаг/тип
+    ("collect_interval_seconds", "Интервал потока новинок, сек.", 60, 3600, "int"),
+    ("views_every_hours", "Снимать просмотры каждые, часов", 0.5, 24, "float"),
+    ("refresh_per_run", "Обновлять давних карточек за проход", 0, 50, "int"),
+    ("new_max_pages", "Страниц новинок за проход", 1, 10, "int"),
+    ("new_max_details_per_run", "Новых карточек за проход", 10, 1000, "int"),
+    ("views_max_per_run", "Просмотров снимать за проход", 100, 20000, "int"),
+]
+
+
+@app.get("/analytics/settings")
+def analytics_settings():
+    from analytics import config as analytics_config
+    cfg = analytics_config.load()
+    meta: dict[str, str] = {}
+    con = analytics_connect()
+    if con is not None:
+        try:
+            meta = {r["key"]: r["value"] for r in con.execute("SELECT key, value FROM meta")}
+        except Exception:
+            meta = {}
+        con.close()
+    defaults = {
+        "collect_interval_seconds": str(cfg.collector.new_every_seconds),
+        "views_every_hours": str(cfg.pageviews.every_hours),
+        "refresh_per_run": str(cfg.collector.refresh_per_run),
+        "new_max_pages": str(cfg.collector.max_pages),
+        "new_max_details_per_run": str(cfg.collector.max_details_per_run),
+        "views_max_per_run": str(cfg.collector.views_max_per_run),
+    }
+    rows = ""
+    for key, label, lo, hi, kind in SETTINGS_FIELDS:
+        current = meta.get(key, defaults[key])
+        step = "0.5" if kind == "float" else "1"
+        rows += (
+            f"<tr><td>{escape(label)}<div class=muted small>по умолчанию: {escape(defaults[key])}</div></td>"
+            f"<td><input type=number name='{key}' value='{escape(current, quote=True)}' "
+            f"min='{lo}' max='{hi}' step='{step}' style='width:140px'></td></tr>"
+        )
+    try:
+        import yaml
+        main_cfg = yaml.safe_load((ROOT / "config.yaml").read_text(encoding="utf-8")) or {}
+    except Exception:
+        main_cfg = {}
+    bot_poll = main_cfg.get("poll_interval_seconds", "—")
+    feed_poll = ((main_cfg.get("feed") or {}).get("poll_seconds") or "—")
+    body = (
+        f"<div class=card><h2>⚙ Настройки сбора аналитики</h2>"
+        f"<p class=muted>Тонкая настройка без правки конфига и без перезапуска: "
+        f"значения хранятся в базе аналитики и применяются со следующего цикла сборщика "
+        f"(каждые {escape(defaults['collect_interval_seconds'])} сек. по умолчанию).</p>"
+        f"<form method=post action='/analytics/settings'>"
+        f"<div class=table-wrap><table><thead><tr><th>Настройка</th><th>Значение</th></tr></thead>"
+        f"<tbody>{rows}</tbody></table></div>"
+        f"<p><button>Сохранить настройки</button></p></form></div>"
+        f"<div class=card><h2>Как обновляется поиск объявлений</h2>"
+        f"<ul>"
+        f"<li><b>Аналитика (поток новинок):</b> каждые {escape(meta.get('collect_interval_seconds', defaults['collect_interval_seconds']))} сек. листает выдачу «сначала новые» по всем 9 категориям, останавливается после 25 известных подряд (обычно 1–3 страницы), качает карточки новых через API.</li>"
+        f"<li><b>Обновление давних:</b> {escape(meta.get('refresh_per_run', defaults['refresh_per_run']))} самых давних активных карточек за проход — ловит смену цены и снятие.</li>"
+        f"<li><b>Просмотры OLX:</b> каждые {escape(meta.get('views_every_hours', defaults['views_every_hours']))} ч. батчами по 50.</li>"
+        f"<li><b>Инвентаризация:</b> раз в сутки в 03:00 обходит все регионы срезами до потолка OLX в 1000 объявлений — так в аналитику попадают все активные, а не только новые.</li>"
+        f"<li><b>Боевой бот:</b> полный обход выдачи каждые {escape(str(bot_poll))} сек. (config.yaml, только вручную через Git); лента подписчиков — каждые {escape(str(feed_poll))} сек.</li>"
+        f"</ul></div>"
+    )
+    return layout("Аналитика: настройки сбора", "/analytics/settings", body,
+                  "Интервалы и объёмы сбора без перезапуска сервиса.")
+
+
+@app.post("/analytics/settings")
+def analytics_settings_save():
+    from analytics.db import set_meta
+    from analytics.store import Store
+    values: dict[str, str] = {}
+    for key, _label, lo, hi, kind in SETTINGS_FIELDS:
+        raw = (request.form.get(key) or "").strip()
+        if not raw:
+            continue
+        try:
+            value = float(raw)
+        except ValueError:
+            abort(400)
+        if kind == "int":
+            value = int(value)
+        if not (lo <= value <= hi):
+            abort(400)
+        values[key] = str(value)
+    if not values:
+        abort(400)
+    with Store(analytics_path()) as store:
+        for key, value in values.items():
+            set_meta(store.connection, key, value)
+        store.connection.commit()
+    return back("/analytics/settings", "Настройки сбора сохранены")
 
 
 # Старые адреса личного режима — на новые, чтобы закладки не ломались.

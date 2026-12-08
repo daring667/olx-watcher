@@ -461,6 +461,8 @@ def analytics_overview_api():
     from dashboard import analytics_path
     cat = request.args.get("cat", "gpu")
     period = request.args.get("period", "30")
+    region = request.args.get("region", "").strip()
+    query = request.args.get("q", "").strip()
     days_map = {"7": 7, "30": 30, "90": 90, "365": 365, "all": None}
     if cat not in ("gpu", "cpu", "mb", "ram", "storage", "psu", "case", "monitor", "cooling"):
         cat = "gpu"
@@ -473,9 +475,15 @@ def analytics_overview_api():
     con = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=10)
     con.row_factory = sqlite3.Row
     try:
+        region_names = [r[0] for r in con.execute(
+            "SELECT DISTINCT region FROM market_daily WHERE group_key=? AND region != ''",
+            (f"cat:{cat}",),
+        ).fetchall()]
+        if region not in region_names:
+            region = ""
         sql = ("SELECT day, median_price, active_n, new_n, closed_n, sold_proxy_n "
-               "FROM market_daily WHERE group_key=? AND region=''")
-        params: list = [f"cat:{cat}"]
+               "FROM market_daily WHERE group_key=? AND region=?")
+        params: list = [f"cat:{cat}", region]
         if days:
             sql += " AND day>=date('now', ?)"
             params.append(f"-{days} days")
@@ -488,6 +496,8 @@ def analytics_overview_api():
                 "WHERE day=? AND region='' AND group_key LIKE ? ORDER BY active_n DESC LIMIT 30",
                 (latest, f"{cat}/%"),
             ).fetchall()]
+            if query:
+                groups = [g for g in groups if query.lower() in g["group_key"].lower()]
             regions = [dict(r) for r in con.execute(
                 "SELECT region, active_n, median_price FROM market_daily "
                 "WHERE day=? AND group_key=? AND region != '' ORDER BY active_n DESC LIMIT 20",
@@ -496,7 +506,8 @@ def analytics_overview_api():
     finally:
         con.close()
     return jsonify(
-        ready=bool(series), cat=cat, period=period, series=series, groups=groups, regions=regions,
+        ready=bool(series), cat=cat, period=period, region=region, q=query,
+        series=series, groups=groups, regions=regions,
         totals={
             "active": series[-1]["active_n"] if series else 0,
             "new": sum(r["new_n"] for r in series),

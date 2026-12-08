@@ -230,14 +230,14 @@ def health():
     return {"ok": True}
 
 
-def _overview_data(cat: str, period_key: str) -> dict:
+def _overview_data(cat: str, period_key: str, region: str = "", query: str = "") -> dict:
     con = _analytics_conn()
     if con is None:
         return {"ready": False}
     try:
         days = PERIODS[period_key]
-        series_sql = "SELECT day, median_price, active_n, new_n, closed_n, sold_proxy_n FROM market_daily WHERE group_key=? AND region=''"
-        query_params: list = [f"cat:{cat}"]
+        series_sql = "SELECT day, median_price, active_n, new_n, closed_n, sold_proxy_n FROM market_daily WHERE group_key=? AND region=?"
+        query_params: list = [f"cat:{cat}", region]
         if days:
             series_sql += " AND day>=date('now', ?)"
             query_params.append(f"-{days} days")
@@ -245,6 +245,12 @@ def _overview_data(cat: str, period_key: str) -> dict:
         series = [dict(r) for r in con.execute(series_sql, query_params).fetchall()]
 
         latest = con.execute("SELECT MAX(day) FROM market_daily").fetchone()[0]
+        region_names = [r[0] for r in con.execute(
+            "SELECT DISTINCT region FROM market_daily WHERE group_key=? AND region != '' ORDER BY region",
+            (f"cat:{cat}",),
+        ).fetchall()]
+        if region not in region_names:
+            region = ""
         groups = []
         regions = []
         if latest:
@@ -257,6 +263,8 @@ def _overview_data(cat: str, period_key: str) -> dict:
                 """,
                 (latest, f"{cat}/%"),
             ).fetchall()]
+            if query:
+                groups = [g for g in groups if query.lower() in g["group_key"].lower()]
             regions = [dict(r) for r in con.execute(
                 """
                 SELECT region, active_n, median_price FROM market_daily
@@ -271,7 +279,8 @@ def _overview_data(cat: str, period_key: str) -> dict:
             "closed": sum(r["closed_n"] for r in series),
             "sold_proxy": sum(r["sold_proxy_n"] for r in series),
         }
-        return {"ready": True, "series": series, "groups": groups, "regions": regions, "totals": totals}
+        return {"ready": True, "series": series, "groups": groups, "regions": regions,
+                "region_names": region_names, "region": region, "totals": totals}
     finally:
         con.close()
 
@@ -301,18 +310,32 @@ def overview():
     period = request.args.get("period", "30")
     if period not in PERIODS:
         period = "30"
-    data = _cached(f"overview:{cat}:{period}", lambda: _overview_data(cat, period))
+    region = request.args.get("region", "").strip()
+    query = request.args.get("q", "").strip()
+    data = _cached(f"overview:{cat}:{period}:{region}:{query}",
+                    lambda: _overview_data(cat, period, region, query))
     name = dict(CATEGORIES)[cat]
     if not data.get("ready"):
         return render_template_string(
             CSS + "<main><div class='card empty'>Аналитика пока не собрана.</div></main>")
     totals = data["totals"]
+    region_names = data.get("region_names") or []
+    region = data.get("region") or ""
+
+    def qs(**over):
+        params = {"cat": cat, "period": period, "region": region, "q": query}
+        params.update(over)
+        return urlencode({k: v for k, v in params.items() if v})
     chips = "".join(
-        f"<a href='/?{urlencode({'cat': c, 'period': period})}' class='{'on' if c == cat else ''}'>{escape(n)}</a>"
+        f"<a href='/?{qs(cat=c)}' class='{'on' if c == cat else ''}'>{escape(n)}</a>"
         for c, n in CATEGORIES)
     period_chips = "".join(
-        f"<a href='/?{urlencode({'cat': cat, 'period': p})}' class='{'on' if p == period else ''}'>"
+        f"<a href='/?{qs(period=p)}' class='{'on' if p == period else ''}'>"
         f"{'Всё время' if p == 'all' else p + ' дн.'}</a>" for p in PERIODS)
+    region_chips = (
+        f"<a href='/?{qs(region='')}' class='{'on' if not region else ''}'>Весь Казахстан</a>"
+        + "".join(f"<a href='/?{qs(region=r)}' class='{'on' if r == region else ''}'>{escape(r)}</a>"
+                  for r in region_names))
     group_rows = "".join(
         f"<tr><td><a href='/group?{urlencode({'key': g['group_key']})}'>{escape(g['group_key'])}</a></td>"
         f"<td class=num>{g['active_n']}</td><td class=num>{g['median_price'] or '—'}</td>"
@@ -332,7 +355,8 @@ def overview():
 <div class='card tile'><div class=v>{totals['closed']}</div><div class=l>Снято за период</div></div>
 <div class='card tile'><div class=v>{totals['sold_proxy']}</div><div class=l>Оценка продаж (proxy)</div></div>
 </div>
-<div class=chips>{chips}</div><div class=chips>{period_chips}</div>
+<div class=chips>{chips}</div><div class=chips>{period_chips}</div><div class=chips>{region_chips}</div>
+<form method=get style="margin:8px 0"><input type=hidden name=cat value="{escape(cat, quote=True)}"><input type=hidden name=period value="{escape(period, quote=True)}"><input type=hidden name=region value="{escape(region, quote=True)}"><input name=q value="{escape(query, quote=True)}" placeholder="группа: rtx3060…"> <button>Найти группу</button></form>
 <div class=card><h3>Медианная цена, ₸</h3>{f'<svg viewBox="0 0 720 160" width="100%"><polyline points="{median_line}" fill=none stroke="#2a78d6" stroke-width=2/></svg>' if median_line else '<p class=muted>Нет данных</p>'}</div>
 <div class=card><h3>Активных объявлений</h3>{f'<svg viewBox="0 0 720 160" width="100%"><polyline points="{active_line}" fill=none stroke="#2a78d6" stroke-width=2/></svg>' if active_line else '<p class=muted>Нет данных</p>'}</div>
 <div class=card><h3>Группы</h3><table><tr><th>Группа</th><th class=num>Активных</th><th class=num>Медиана, ₸</th><th class=num>Средняя, ₸</th></tr>{group_rows or '<tr><td colspan=4 class=muted>Пока пусто</td></tr>'}</table></div>

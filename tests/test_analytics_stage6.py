@@ -186,3 +186,61 @@ def test_single_item_ad_not_split(tmp_path):
         assert store.connection.execute(
             "SELECT COUNT(*) FROM ads WHERE ad_id LIKE '77#%'"
         ).fetchone()[0] == 0
+
+
+def test_effective_cfg_meta_overrides(tmp_path):
+    from analytics import collector
+    from analytics.db import set_meta
+    path = tmp_path / "analytics.sqlite3"
+    cfg = config.AnalyticsConfig(db_path=path)
+    with Store(path) as store:
+        set_meta(store.connection, "collect_interval_seconds", "120")
+        set_meta(store.connection, "views_every_hours", "4")
+        set_meta(store.connection, "refresh_per_run", "9")
+        store.connection.commit()
+        eff = collector.effective_cfg(store, cfg)
+        assert eff.collector.new_every_seconds == 120
+        assert eff.pageviews.every_hours == 4.0
+        assert eff.collector.refresh_per_run == 9
+        assert eff.collector.max_pages == cfg.collector.max_pages
+
+
+def test_dashboard_settings_and_filters(tmp_path, monkeypatch):
+    import dashboard
+    from analytics import aggregate
+    watcher_db = tmp_path / "watcher.sqlite3"
+    analytics_db = tmp_path / "analytics.sqlite3"
+    now = time.time()
+    with Store(analytics_db) as store:
+        seed_classified(store, make_ad(41), now=now - 3600)
+        aggregate.build_daily_recent(store, 2, now=now)
+    monkeypatch.setattr(dashboard, "DB", watcher_db)
+    monkeypatch.setattr(dashboard, "analytics_path", lambda: analytics_db)
+    client = dashboard.app.test_client()
+
+    page = client.get("/analytics/settings")
+    assert page.status_code == 200
+    assert "Настройки сбора" in page.get_data(as_text=True)
+    assert "Как обновляется поиск" in page.get_data(as_text=True)
+
+    saved = client.post("/analytics/settings", data={
+        "collect_interval_seconds": "120",
+        "views_every_hours": "4",
+        "refresh_per_run": "9",
+        "new_max_pages": "2",
+        "new_max_details_per_run": "50",
+        "views_max_per_run": "500",
+    }, headers={"Origin": "http://localhost"})
+    assert saved.status_code == 302
+    with Store(analytics_db) as store:
+        from analytics.db import get_meta
+        assert get_meta(store.connection, "collect_interval_seconds") == "120"
+        assert get_meta(store.connection, "views_every_hours") == "4.0"
+
+    filtered = client.get("/analytics?cat=gpu&period=30&region=" + "Алматинская%20область" + "&q=rtx3060")
+    assert filtered.status_code == 200
+    assert "gpu/rtx3060/12gb" in filtered.get_data(as_text=True)
+
+    bad = client.post("/analytics/settings", data={"collect_interval_seconds": "10"},
+                      headers={"Origin": "http://localhost"})
+    assert bad.status_code == 400

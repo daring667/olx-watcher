@@ -390,6 +390,48 @@ def reclassify_all(store: Store, cfg: config.AnalyticsConfig) -> dict[str, int]:
     return counts
 
 
+def effective_cfg(store: Store, cfg: config.AnalyticsConfig) -> config.AnalyticsConfig:
+    """Конфиг сборщика с runtime-настройками из meta (страница настроек панели).
+
+    Так тонкие настройки времени/объёмов меняются без правки `config.yaml`
+    (рабочее дерево остаётся чистым для деплоя) и без перезапуска сервиса.
+    """
+    import dataclasses
+
+    def _int(key: str, default: int) -> int:
+        raw = get_meta(store.connection, key)
+        try:
+            return int(float(raw)) if raw is not None else default
+        except ValueError:
+            return default
+
+    def _float(key: str, default: float) -> float:
+        raw = get_meta(store.connection, key)
+        try:
+            return float(raw) if raw is not None else default
+        except ValueError:
+            return default
+
+    return dataclasses.replace(
+        cfg,
+        collector=config.CollectorConfig(
+            max_pages=max(1, _int("new_max_pages", cfg.collector.max_pages)),
+            known_streak=cfg.collector.known_streak,
+            max_details_per_run=max(1, _int("new_max_details_per_run", cfg.collector.max_details_per_run)),
+            refresh_per_run=max(0, _int("refresh_per_run", cfg.collector.refresh_per_run)),
+            inventory_max_details=cfg.collector.inventory_max_details,
+            inventory_max_pages=cfg.collector.inventory_max_pages,
+            new_every_seconds=max(60, _int("collect_interval_seconds", cfg.collector.new_every_seconds)),
+            views_max_per_run=max(1, _int("views_max_per_run", cfg.collector.views_max_per_run)),
+        ),
+        pageviews=config.PageViewsConfig(
+            enabled=cfg.pageviews.enabled,
+            batch_size=cfg.pageviews.batch_size,
+            every_hours=max(0.5, _float("views_every_hours", cfg.pageviews.every_hours)),
+        ),
+    )
+
+
 def archive_db_path(cfg: config.AnalyticsConfig):
     path = cfg.archive.path
     if not path:
@@ -419,6 +461,7 @@ def run_once(cfg: config.AnalyticsConfig, with_views: bool = True) -> dict[str, 
     report: dict[str, dict[str, int]] = {}
     archive_path = archive_db_path(cfg)
     with Store(cfg.db_path) as store:
+        cfg = effective_cfg(store, cfg)
         for category in cfg.categories:
             if not category.enabled:
                 continue
@@ -486,6 +529,11 @@ def main(argv: list[str] | None = None) -> int:
 
     last_views = 0.0
     while True:
+        # Конфиг и runtime-настройки перечитываются каждую итерацию:
+        # правки в панели применяются без перезапуска сервиса.
+        cfg = config.load()
+        with Store(cfg.db_path) as store:
+            cfg = effective_cfg(store, cfg)
         report = run_once(cfg, with_views=False)
         log.info("новинки: %s", report)
         if cfg.pageviews.enabled and time.time() - last_views >= cfg.pageviews.every_hours * 3600:
