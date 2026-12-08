@@ -45,8 +45,9 @@ def _explicit_model_present(group_key: str, text: str) -> bool:
     if suffix:
         candidates.update({f"{number}{suffix}", f"{number} {suffix}", f"{number}-{suffix}"})
     for candidate in candidates:
-        if re.search(rf"\b{re.escape(brand)}\s?{re.escape(candidate)}\b", text):
-            return True
+        for brand_variant in {brand, brand.replace("-", " ")}:
+            if re.search(rf"\b{re.escape(brand_variant)}\s?{re.escape(candidate)}\b", text):
+                return True
         if brand in ("gt", "gtx") and re.search(rf"\b{re.escape(candidate)}\s?{re.escape(brand)}\b", text):
             return True  # обратный порядок «7600 GT»
     # «Radeon 5700XT» / «GeForce 7600»: вендор словом, модель числом с суффиксом
