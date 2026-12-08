@@ -364,9 +364,10 @@ def alias_matches(alias: str, title: str, content: str) -> bool:
 def assess(listing: Listing, config: dict) -> Listing:
     """Определяет модель, выгодность и риски по настраиваемым правилам."""
     content = f"{listing.title} {listing.description}".casefold()
+    gpu_series = bool(config.get("gpu_series_filter", listing.profile_id == "gpu"))
     # Модель берём правилом по заголовку, а не перебором псевдонимов: правило
     # само справляется со слитной записью, дефисом, кириллицей и суффиксом Ti.
-    series = detect_series(listing.title or "", config.get("model_number_keywords", ()))
+    series = detect_series(listing.title or "", config.get("model_number_keywords", ())) if gpu_series else None
     model_name = series_label(series)
     risks = [word for word in config.get("risk_keywords", []) if word.casefold() in content]
     return replace(listing, model=model_name, risk_flags=", ".join(risks))
@@ -386,16 +387,87 @@ def price_limit(listing: Listing, config: dict) -> int:
     return int(config["max_price_kzt"])
 
 
-def effective_config(config: dict, storage: Storage) -> dict:
-    """Конфиг с потолком цены, переопределённым командой /setprice."""
-    override = storage.setting("override_max_price", "")
-    if not override:
-        return config
+PERSONAL_SETTING_KEYS = (
+    "poll_interval_seconds", "max_pages_per_search", "page_delay_seconds",
+    "max_candidates_per_search", "missing_cycles_before_gone", "daily_summary_time",
+    "notify_existing_on_first_run", "max_price_kzt", "search_urls",
+    "required_any_keywords", "foreign_vendor_keywords", "model_number_keywords",
+    "outdated_keywords", "mining_keywords", "hard_excluded_keywords",
+    "excluded_any_keywords", "risk_keywords", "models",
+)
+
+
+def _load_json_meta(storage: Storage, key: str, expected_type: type):
+    raw = storage.setting(key, "")
+    if not raw:
+        return None
     try:
-        return {**config, "max_price_kzt": int(override)}
+        parsed = json.loads(raw)
+        return parsed if isinstance(parsed, expected_type) else None
     except ValueError:
-        logging.warning("Ненадёжное значение override_max_price=%r, беру из конфига", override)
-        return config
+        logging.warning("Повреждённый JSON в настройке %s — игнорирую", key)
+        return None
+
+
+def merge_profile(base: dict, profile: dict) -> dict:
+    """Объединяет базовый конфиг с настройками профиля без утечки GPU-стоп-слов."""
+    merged = {**base, **profile}
+    is_gpu = profile.get("id") == "gpu"
+    merged.setdefault("gpu_series_filter", is_gpu)
+    if not is_gpu:
+        for key in ("foreign_vendor_keywords", "model_number_keywords",
+                    "outdated_keywords", "mining_keywords", "models", "hard_excluded_keywords"):
+            if key not in profile:
+                merged[key] = []
+    return merged
+
+
+def effective_config(config: dict, storage: Storage) -> dict:
+    """Конфиг с учётом настроек из БД (панель управления, /setprice, /menu)."""
+    merged = dict(config or {})
+    overrides = _load_json_meta(storage, "personal_settings", dict)
+    if overrides:
+        for key in PERSONAL_SETTING_KEYS:
+            if key in overrides:
+                merged[key] = overrides[key]
+
+    override_price = storage.setting("override_max_price", "")
+    if override_price:
+        try:
+            merged["max_price_kzt"] = int(override_price)
+        except ValueError:
+            logging.warning("Ненадёжное значение override_max_price=%r, беру из конфига", override_price)
+
+    base_profiles = [dict(p) for p in merged.get("profiles", []) if isinstance(p, dict) and p.get("id")]
+    if not base_profiles:
+        base_profiles = [{"id": "gpu", "name": "Видеокарты", "enabled": True}]
+    by_id = {p["id"]: p for p in base_profiles}
+    order = [p["id"] for p in base_profiles]
+
+    custom_profiles = _load_json_meta(storage, "personal_profiles", list)
+    if custom_profiles:
+        for p in custom_profiles:
+            if not isinstance(p, dict) or not p.get("id"):
+                continue
+            pid = str(p["id"])
+            if pid in by_id:
+                by_id[pid] = {**by_id[pid], **p}
+            else:
+                by_id[pid] = dict(p)
+                order.append(pid)
+
+    profiles = []
+    for pid in order:
+        p = dict(by_id[pid])
+        p.setdefault("gpu_series_filter", pid == "gpu")
+        flag = storage.setting(f"profile_enabled:{pid}", "")
+        if flag in {"0", "1"}:
+            p["enabled"] = flag == "1"
+        else:
+            p["enabled"] = bool(p.get("enabled", True))
+        profiles.append(p)
+    merged["profiles"] = profiles
+    return merged
 
 
 def model_number_in(number: str, title: str) -> bool:
@@ -432,16 +504,14 @@ def evaluate(listing: Listing, config: dict) -> str:
     for word in config.get("hard_excluded_keywords", []):
         if word.casefold() in content:
             return f"стоп-слово: {word}"
-    # Аксессуары ищем ТОЛЬКО в заголовке. В описании настоящей видеокарты
-    # «вентилятор», «кулер», «радиатор» и «термопрокладки» встречаются постоянно
-    # — это рассказ про систему охлаждения. По описанию так терялось около 60
-    # живых карт, а сам аксессуар всегда заявляет себя в заголовке.
     # Все эти правила смотрят ТОЛЬКО заголовок. В описании настоящей карты
     # и «вентилятор», и сравнение с Radeon, и упоминание старой GT встречаются
     # сплошь и рядом — по описанию сюда протекала 21 чужая карта и терялось
     # около 60 своих. Товар всегда называет себя в заголовке.
-    series = detect_series(listing.title or "", config.get("model_number_keywords", ()))
-    if is_outdated_series(series):
+    gpu_series = bool(config.get("gpu_series_filter", listing.profile_id == "gpu"))
+    model_nums = config.get("model_number_keywords") or []
+    series = detect_series(listing.title or "", model_nums) if gpu_series else None
+    if gpu_series and is_outdated_series(series):
         return f"устаревшая серия: {series_label(series)}"
     for key, label in (("excluded_any_keywords", "комплектующая"),
                        ("outdated_keywords", "устаревшая серия")):
@@ -450,18 +520,20 @@ def evaluate(listing: Listing, config: dict) -> str:
                 return f"{label}: {word}"
     # У чужого вендора есть поблажка: если в заголовке есть и наше ключевое
     # слово, это сборный лот вроде «GTX 660Ti / R9 270X» — такое оставляем.
-    if not any(word.casefold() in title for word in config["required_any_keywords"]):
+    req_words = config.get("required_any_keywords") or []
+    if not any(word.casefold() in title for word in req_words):
         for word in config.get("foreign_vendor_keywords", []):
             if word.casefold() in title:
                 return f"другой вендор: {word}"
     # Вендор ищем по всему тексту, голый номер модели — только в заголовке.
     # «Видеокарта Palit 1660 ti» не содержит ни nvidia, ни geforce, и без этой
     # проверки терялись 34 обычные карты. В описании номер брать нельзя:
-    # «тянет 1080p» есть почти везде.
-    if (not any(word.casefold() in content for word in config["required_any_keywords"])
-            and not any(model_number_in(str(number), title) for number in config.get("model_number_keywords", []))
-            and not is_nvidia_series(series)):
-        return "нет ключевого слова"
+    # «тянет 1080p» есть почти везде. Если ключевые слова не заданы, пропускаем.
+    if req_words or model_nums or gpu_series:
+        if (not any(word.casefold() in content for word in req_words)
+                and not any(model_number_in(str(number), title) for number in model_nums)
+                and not is_nvidia_series(series)):
+            return "нет ключевого слова"
     if listing.price_kzt is None:
         return "цена не распознана"
     limit = price_limit(listing, config)
@@ -743,8 +815,8 @@ def daily_summary_loop(token: str, chat_id: str, config: dict, stop: threading.E
             # Раньше сравнивалась строка «%H:%M» при опросе раз в 20 секунд:
             # стоило потоку задержаться, минута проскакивала и сводки за день
             # не было вовсе. Теперь шлём, как только нужное время наступило.
-            target = config.get("daily_summary_time", "21:00")
-            hours, _, minutes = target.partition(":")
+            target = effective_config(load_config(), storage).get("daily_summary_time", config.get("daily_summary_time", "21:00"))
+            hours, _, minutes = str(target).partition(":")
             if (now.hour, now.minute) < (int(hours), int(minutes)):
                 continue
             marker = now.strftime("%Y-%m-%d")
@@ -859,10 +931,11 @@ def handle_setprice(token: str, storage: Storage, message: dict) -> None:
     arg = message.get("text", "")[len("/setprice"):].strip()
     if not arg:
         current = storage.setting("override_max_price", "")
-        config_price = load_config().get("max_price_kzt", "?")
+        eff = effective_config(load_config(), storage)
+        config_price = eff.get("max_price_kzt", "?")
         info = f"Текущий потолок: <b>{current or config_price} ₸</b>"
         if current:
-            info += " (переопределён через бот)"
+            info += " (переопределён)"
         telegram_request(token, "sendMessage", chat_id=chat_id,
                          text=f"{info}\nИспользование: <code>/setprice 80000</code> или <code>/setprice reset</code>",
                          parse_mode="HTML")
@@ -1057,7 +1130,9 @@ def handle_update(token: str, storage: Storage, update: dict, allowed_chat_id: s
                 keyboard, answer = main_menu(storage), "Меню"
             elif action == "p":
                 key = f"profile_enabled:{payload}"
-                enabled = storage.setting(key, "1") != "1"
+                cur_profiles = {p["id"]: p for p in effective_config(load_config(), storage).get("profiles", [])}
+                cur_enabled = bool(cur_profiles.get(payload, {}).get("enabled", True))
+                enabled = not cur_enabled
                 storage.set_setting(key, "1" if enabled else "0")
                 keyboard, answer = profiles_menu(storage), f"Профиль {'включён' if enabled else 'выключен'}"
             else:
@@ -1132,11 +1207,10 @@ def main_menu(storage: Storage) -> dict:
 
 
 def profiles_menu(storage: Storage) -> dict:
-    profiles = load_config().get("profiles", [])
+    profiles = effective_config(load_config(), storage).get("profiles", [])
     buttons = []
     for profile in profiles:
-        default = "1" if profile.get("enabled", True) else "0"
-        enabled = storage.setting(f"profile_enabled:{profile['id']}", default) == "1"
+        enabled = bool(profile.get("enabled", True))
         buttons.append([{"text": f"{'✅' if enabled else '⬜'} {profile.get('name', profile['id'])}", "callback_data": f"p:{profile['id']}"}])
     buttons.append([{"text": "⬅️ Меню", "callback_data": "m:menu"}])
     return {"inline_keyboard": buttons}
@@ -1257,6 +1331,50 @@ def debug_once(config: dict, count: int) -> None:
             print(f"{number}. {verdict} | {listing.price_kzt} ₸ | модель: {model} | потолок: {price_limit(listing, config):,} ₸\n   {listing.title[:70]}\n   {listing.url}")
 
 
+def recompute_ads(storage: Storage, config: dict) -> dict:
+    """Пересчитывает причины отсева и модели уже сохранённых объявлений."""
+    rows = storage.connection.execute("SELECT * FROM ads").fetchall()
+    config = effective_config(config, storage)
+    by_profile = {p["id"]: merge_profile(config, p) for p in config.get("profiles", [])}
+    updated = remodelled = sellers_fixed = 0
+    for row in rows:
+        p_cfg = by_profile.get(row["profile_id"], config)
+        listing = assess(Listing(
+            row["ad_id"], row["url"], row["title"] or "", row["price_kzt"],
+            row["description"] or "", profile_id=row["profile_id"],
+        ), p_cfg)
+        reason = evaluate(listing, p_cfg)
+        if reason != (row["reject_reason"] or ""):
+            storage.connection.execute("UPDATE ads SET reject_reason=? WHERE ad_id=?",
+                                       (reason, row["ad_id"]))
+            updated += 1
+        # Модель обновляем отдельно от причины: раньше она переписывалась
+        # только вместе с ней, и после правки одних лишь ценовых ориентиров
+        # (причины те же) модель у всех записей так и оставалась пустой.
+        if listing.model and listing.model != row["model"]:
+            remodelled += 1
+        rank = series_rank(detect_series(row["title"] or "", p_cfg.get("model_number_keywords", ()))) if p_cfg.get("gpu_series_filter", row["profile_id"] == "gpu") else None
+        storage.connection.execute("UPDATE ads SET model=?, model_rank=? WHERE ad_id=?",
+                                   (listing.model, rank, row["ad_id"]))
+        # Имя продавца чистим от хвоста «на OLX с … Онлайн в 05:22»:
+        # без этого один человек выглядел новым продавцом каждый обход.
+        seller = clean_seller_name(row["seller_name"])
+        if seller != row["seller_name"]:
+            storage.connection.execute("UPDATE ads SET seller_name=? WHERE ad_id=?",
+                                       (seller, row["ad_id"]))
+            sellers_fixed += 1
+        mining = int(is_mining_card(listing, p_cfg))
+        if mining != (row["is_mining"] or 0):
+            storage.connection.execute("UPDATE ads SET is_mining=? WHERE ad_id=?", (mining, row["ad_id"]))
+    storage.connection.commit()
+    mining_total = storage.connection.execute("SELECT COUNT(*) FROM ads WHERE is_mining=1").fetchone()[0]
+    passed = sum(1 for r in storage.connection.execute("SELECT reject_reason FROM ads") if not r["reject_reason"])
+    return {
+        "total": len(rows), "updated": updated, "remodelled": remodelled,
+        "sellers_fixed": sellers_fixed, "mining": mining_total, "passed": passed,
+    }
+
+
 def backfill_reasons(config: dict) -> None:
     """Проставляет причину отсева уже накопленным объявлениям.
 
@@ -1266,47 +1384,13 @@ def backfill_reasons(config: dict) -> None:
     """
     storage = Storage()
     try:
-        rows = storage.connection.execute("SELECT * FROM ads").fetchall()
-        config = effective_config(config, storage)
-        by_profile = {p["id"]: {**config, **p} for p in config.get("profiles", [])}
-        updated = remodelled = sellers_fixed = 0
-        for row in rows:
-            listing = assess(Listing(
-                row["ad_id"], row["url"], row["title"] or "", row["price_kzt"],
-                row["description"] or "", profile_id=row["profile_id"],
-            ), by_profile.get(row["profile_id"], config))
-            reason = evaluate(listing, by_profile.get(row["profile_id"], config))
-            if reason != (row["reject_reason"] or ""):
-                storage.connection.execute("UPDATE ads SET reject_reason=? WHERE ad_id=?",
-                                           (reason, row["ad_id"]))
-                updated += 1
-            # Модель обновляем отдельно от причины: раньше она переписывалась
-            # только вместе с ней, и после правки одних лишь ценовых ориентиров
-            # (причины те же) модель у всех записей так и оставалась пустой.
-            if listing.model and listing.model != row["model"]:
-                remodelled += 1
-            rank = series_rank(detect_series(row["title"] or "", config.get("model_number_keywords", ())))
-            storage.connection.execute("UPDATE ads SET model=?, model_rank=? WHERE ad_id=?",
-                                       (listing.model, rank, row["ad_id"]))
-            # Имя продавца чистим от хвоста «на OLX с … Онлайн в 05:22»:
-            # без этого один человек выглядел новым продавцом каждый обход.
-            seller = clean_seller_name(row["seller_name"])
-            if seller != row["seller_name"]:
-                storage.connection.execute("UPDATE ads SET seller_name=? WHERE ad_id=?",
-                                           (seller, row["ad_id"]))
-                sellers_fixed += 1
-            mining = int(is_mining_card(listing, by_profile.get(row["profile_id"], config)))
-            if mining != (row["is_mining"] or 0):
-                storage.connection.execute("UPDATE ads SET is_mining=? WHERE ad_id=?", (mining, row["ad_id"]))
-        storage.connection.commit()
-        mining_total = storage.connection.execute("SELECT COUNT(*) FROM ads WHERE is_mining=1").fetchone()[0]
-        passed = sum(1 for r in storage.connection.execute("SELECT reject_reason FROM ads") if not r["reject_reason"])
-        print(f"Майнинговых карт помечено: {mining_total}.")
+        stats = recompute_ads(storage, config)
+        print(f"Майнинговых карт помечено: {stats['mining']}.")
         unique = storage.connection.execute(
             "SELECT COUNT(DISTINCT seller_name) FROM ads WHERE seller_name IS NOT NULL").fetchone()[0]
-        print(f"Имён продавцов очищено: {sellers_fixed}, уникальных продавцов: {unique}.")
-        print(f"Пересчитано {len(rows)} объявлений, причин обновлено {updated}, "
-              f"моделей распознано {remodelled}. Проходят фильтр: {passed}.")
+        print(f"Имён продавцов очищено: {stats['sellers_fixed']}, уникальных продавцов: {unique}.")
+        print(f"Пересчитано {stats['total']} объявлений, причин обновлено {stats['updated']}, "
+              f"моделей распознано {stats['remodelled']}. Проходят фильтр: {stats['passed']}.")
         print("\nПричины отсева:")
         for r in storage.connection.execute(
                 "SELECT reject_reason r, COUNT(*) c FROM ads WHERE reject_reason != '' GROUP BY r ORDER BY c DESC"):
@@ -1366,6 +1450,18 @@ def print_favorites() -> None:
         storage.close()
 
 
+def wait_next_cycle(storage: Storage, stop: threading.Event, started: float) -> None:
+    """Ждёт до следующего цикла, реагируя на смену частоты и ручной запуск из панели."""
+    while not stop.is_set():
+        if storage.setting("personal_run_now", "0") == "1" and storage.setting("watcher_paused", "0") != "1":
+            storage.set_setting("personal_run_now", "0")
+            return
+        interval = max(60, int(effective_config(load_config(), storage).get("poll_interval_seconds", 3600)))
+        if time.monotonic() - started >= interval:
+            return
+        stop.wait(5)
+
+
 def main(debug_count: int | None = None) -> None:
     config = load_config()
     if debug_count is not None:
@@ -1376,7 +1472,6 @@ def main(debug_count: int | None = None) -> None:
         raise SystemExit("Заполните TELEGRAM_BOT_TOKEN и TELEGRAM_CHAT_ID в .env.")
     storage = Storage()
     session = olx_session()
-    max_pages, page_delay = int(config.get("max_pages_per_search", 0)), float(config.get("page_delay_seconds", 1))
     stop = threading.Event()
     threading.Thread(target=telegram_listener, args=(token, chat_id, stop, config), daemon=True, name="telegram-listener").start()
     threading.Thread(target=daily_summary_loop, args=(token, chat_id, config, stop), daemon=True, name="daily-summary").start()
@@ -1391,21 +1486,28 @@ def main(debug_count: int | None = None) -> None:
         logging.info("Публичный режим включён")
     register_commands(token, owner_ids, public)
     olx_feed.setup_menu_button(token, config)
-    logging.info("Помощник запущен: обход раз в %s сек.; команды Telegram по «/»", config["poll_interval_seconds"])
+    start_cfg = effective_config(config, storage)
+    logging.info("Помощник запущен: обход раз в %s сек.; команды Telegram по «/»", start_cfg.get("poll_interval_seconds", 3600))
     try:
-        while True:
+        while not stop.is_set():
             started = time.monotonic(); scanned = new = matched = 0
             if storage.setting("watcher_paused", "0") == "1":
-                logging.info("Мониторинг на паузе — управление доступно в Telegram")
-                stop.wait(20)
+                logging.info("Мониторинг на паузе — управление доступно в Telegram и панели")
+                stop.wait(5)
                 continue
-            profiles = config.get("profiles", [{"id": "gpu", "enabled": True}])
-            profiles = [p for p in profiles if storage.setting(f"profile_enabled:{p['id']}", "1" if p.get("enabled", True) else "0") == "1"]
+            if storage.setting("personal_run_now", "0") == "1":
+                storage.set_setting("personal_run_now", "0")
+            cycle_config = effective_config(load_config(), storage)
+            max_pages = max(0, int(cycle_config.get("max_pages_per_search", 0)))
+            page_delay = max(0.5, float(cycle_config.get("page_delay_seconds", 1.5)))
+            max_candidates = max(1, int(cycle_config.get("max_candidates_per_search", 60)))
+            missing_limit = max(1, int(cycle_config.get("missing_cycles_before_gone", 3)))
+            notify_existing = bool(cycle_config.get("notify_existing_on_first_run", False))
+            profiles = [p for p in cycle_config.get("profiles", []) if p.get("enabled", True)]
             seen_ids: set[str] = set()
             complete_urls: list[str] = []
-            cycle_config = effective_config(config, storage)
             for profile in profiles:
-                profile_config = {**cycle_config, **profile}
+                profile_config = merge_profile(cycle_config, profile)
                 for search_url in profile_config.get("search_urls", []):
                     # Базовый снимок отдельно на каждую ссылку: добавить новый
                     # город иначе значило бы разослать всю его выдачу как
@@ -1423,7 +1525,7 @@ def main(debug_count: int | None = None) -> None:
                                               ok=response.status_code < 400,
                                               latency_ms=int((time.monotonic() - _started) * 1000))
                             response.raise_for_status()
-                            cards = extract_listings(search_url, response.text, int(config["max_candidates_per_search"]))
+                            cards = extract_listings(search_url, response.text, max_candidates)
                         except NETWORK_ERRORS as error:
                             storage.record_error("Страница выдачи OLX", error)
                             logging.warning("Не удалось прочитать страницу %d: %s", page_number, error)
@@ -1445,15 +1547,15 @@ def main(debug_count: int | None = None) -> None:
                                     logging.info("Снижение цены: %s (%s → %s)", brief.ad_id, *decrease)
                                 continue
                             new += 1; page_new += 1
-                            if url_baseline and not config.get("notify_existing_on_first_run", False):
+                            if url_baseline and not notify_existing:
                                 storage.add_baseline(replace(brief, profile_id=profile_config["id"])); continue
                             try:
                                 listing = assess(fetch_details(session, replace(brief, profile_id=profile_config["id"])), profile_config)
                                 reason = evaluate(listing, profile_config)
-                                storage.add_new(
-                                    listing, reason, is_mining_card(listing, profile_config),
-                                    series_rank(detect_series(listing.title or "",
-                                                              profile_config.get("model_number_keywords", ()))))
+                                rank = (series_rank(detect_series(listing.title or "",
+                                        profile_config.get("model_number_keywords", ())))
+                                        if profile_config.get("gpu_series_filter", profile_config["id"] == "gpu") else None)
+                                storage.add_new(listing, reason, is_mining_card(listing, profile_config), rank)
                                 if not reason:
                                     notify(token, chat_id, listing, storage, profile_config); matched += 1
                             except NETWORK_ERRORS as error:
@@ -1471,12 +1573,17 @@ def main(debug_count: int | None = None) -> None:
                         if url_baseline:
                             storage.set_setting(url_key, "1")
                             logging.info("Базовый снимок построен: %s (%d объявлений)", search_url, len(cycle_ids))
-            gone = storage.sweep_missing(complete_urls, seen_ids, int(config.get("missing_cycles_before_gone", 3)))
+            gone = storage.sweep_missing(complete_urls, seen_ids, missing_limit)
             if gone:
                 logging.info("Помечено снятыми: %d", gone)
+            duration = round(time.monotonic() - started, 1)
+            storage.set_setting("personal_last_cycle", json.dumps({
+                "at": int(time.time()), "scanned": scanned, "new": new,
+                "matched": matched, "gone": gone, "duration": duration,
+            }))
             logging.info("ИТОГ ПРОГОНА: просмотрено=%d, новых=%d, отправлено=%d, снято=%d, время=%.1f сек.",
-                         scanned, new, matched, gone, time.monotonic() - started)
-            stop.wait(int(config["poll_interval_seconds"]))
+                         scanned, new, matched, gone, duration)
+            wait_next_cycle(storage, stop, started)
     finally:
         stop.set(); storage.close()
 
