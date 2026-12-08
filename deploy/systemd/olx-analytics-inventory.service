@@ -12,4 +12,4 @@ ExecStart={{PROJECT_DIR}}/venv/bin/python -m analytics.inventory --once
 StandardOutput=journal
 StandardError=journal
 SyslogIdentifier=olx-analytics-inventory
-TimeoutStartSec=2h
+TimeoutStartSec=6h

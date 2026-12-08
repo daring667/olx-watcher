@@ -371,7 +371,7 @@ analytics:
     known_streak: 25
     max_details_per_run: 100
     refresh_per_run: 5
-    inventory_max_details: 300
+    inventory_max_details: 3000
     inventory_max_pages: 25
     new_every_seconds: 600
     views_max_per_run: 2000

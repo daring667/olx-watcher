@@ -46,7 +46,7 @@ class CollectorConfig:
     known_streak: int = 25
     max_details_per_run: int = 100
     refresh_per_run: int = 5
-    inventory_max_details: int = 300
+    inventory_max_details: int = 3000
     inventory_max_pages: int = 25
     new_every_seconds: int = 600
     views_max_per_run: int = 2000
@@ -189,7 +189,7 @@ def load(path: Path | None = None) -> AnalyticsConfig:
             known_streak=max(1, int(raw_collector.get("known_streak", 25))),
             max_details_per_run=max(1, int(raw_collector.get("max_details_per_run", 100))),
             refresh_per_run=max(0, int(raw_collector.get("refresh_per_run", 5))),
-            inventory_max_details=max(0, int(raw_collector.get("inventory_max_details", 300))),
+            inventory_max_details=max(0, int(raw_collector.get("inventory_max_details", 3000))),
             inventory_max_pages=max(1, int(raw_collector.get("inventory_max_pages", 25))),
             new_every_seconds=max(60, int(raw_collector.get("new_every_seconds", 600))),
             views_max_per_run=max(1, int(raw_collector.get("views_max_per_run", 2000))),
