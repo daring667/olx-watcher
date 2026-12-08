@@ -13,5 +13,7 @@ __all__ = [
     "entitlements",
     "calibrate",
     "model",
+    "inventory",
+    "multilots",
     "collector",
 ]

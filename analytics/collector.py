@@ -17,7 +17,7 @@ from curl_cffi import requests as impersonated
 
 from olx_watcher import olx_session, page_url
 
-from . import aggregate, budget, classify, config, pageviews
+from . import aggregate, budget, classify, config, multilots, pageviews
 from . import model as shadow_model
 from .db import get_meta, set_meta
 from .listing import extract_refs
@@ -116,6 +116,84 @@ def _fetch_page(
         return None
 
 
+def _handle_multilot(
+    store: Store,
+    ad: dict,
+    clf: classify.Classification,
+    *,
+    now: float | None = None,
+) -> dict:
+    """Разбирает прайс-лот в дочерние карточки; родителя помечает `lot`."""
+    stamp = time.time() if now is None else now
+    ad_id = str(ad.get("id") or ad.get("ad_id") or "")
+    items, skipped = multilots.parse_items(ad.get("description"))
+    if not multilots.is_multi(items):
+        return {"handled": False, "parsed": 0, "skipped": skipped, "full": False}
+
+    parent = store.connection.execute(
+        "SELECT url, subcategory, category_id, region, city, district, seller_id, seller_name, business FROM ads WHERE ad_id = ?",
+        (ad_id,),
+    ).fetchone()
+
+    for index, item in enumerate(items, start=1):
+        child_id = f"{ad_id}#{index}"
+        store.connection.execute(
+            """
+            INSERT INTO ads(
+                ad_id, url, title, description, subcategory, category_id,
+                price, currency, price_kind, region, city, district,
+                seller_id, seller_name, business, status,
+                first_seen, last_seen, last_detail_at, raw_json
+            ) VALUES(?, ?, ?, ?, ?, ?, ?, 'KZT', 'fixed', ?, ?, ?, ?, ?, ?, 'active', ?, ?, ?, ?)
+            ON CONFLICT(ad_id) DO UPDATE SET
+                title = excluded.title, description = excluded.description,
+                price = excluded.price, last_seen = excluded.last_seen
+            """,
+            (
+                child_id,
+                parent["url"] if parent else None,
+                item.title, item.title,
+                parent["subcategory"] if parent else None,
+                parent["category_id"] if parent else None,
+                item.price,
+                parent["region"] if parent else None,
+                parent["city"] if parent else None,
+                parent["district"] if parent else None,
+                parent["seller_id"] if parent else None,
+                parent["seller_name"] if parent else None,
+                parent["business"] if parent else 0,
+                stamp, stamp, stamp,
+                '{"parsed_from": "' + ad_id + '", "line": ' + __import__("json").dumps(item.title, ensure_ascii=False) + "}",
+            ),
+        )
+        store.apply_classification(child_id, item.classification, now=stamp)
+        store.connection.execute(
+            """
+            INSERT INTO ad_snapshots(ad_id, ts, price, currency, price_kind, status, note)
+            VALUES(?, ?, ?, 'KZT', 'fixed', 'active', 'parsed')
+            ON CONFLICT DO NOTHING
+            """,
+            (child_id, stamp, item.price),
+        )
+        store.connection.commit()
+
+    if clf.decision != "rejected":
+        store.connection.execute(
+            "UPDATE ads SET decision='disputed', decision_reason='lot', in_stats=0 WHERE ad_id = ?",
+            (ad_id,),
+        )
+        store.connection.commit()
+
+    full = skipped == 0
+    if full:
+        store.connection.execute(
+            "DELETE FROM review_queue WHERE ad_id = ? AND status='open' AND source='disputed'",
+            (ad_id,),
+        )
+        store.connection.commit()
+    return {"handled": True, "parsed": len(items), "skipped": skipped, "full": full}
+
+
 def process_ad_record(
     store: Store,
     cfg: config.AnalyticsConfig,
@@ -139,9 +217,18 @@ def process_ad_record(
     shadow = _shadow_prediction(f"{ad.get('title') or ''} {ad.get('description') or ''}")
     if shadow is not None:
         store.update_shadow(ad_id, shadow[0], shadow[1], now=now)
+
+    # Лот с прайсом в описании: позиции разбираем в дочерние карточки.
+    multi = _handle_multilot(store, ad, clf, now=now)
     aggregate.link_life(store, ad_id, cfg.lifecycle)
     aggregate.update_status_lifecycle(store, ad_id, cfg.lifecycle, now=now)
 
+    if multi["handled"]:
+        if not multi["full"]:
+            store.enqueue_review(
+                ad_id, source="disputed", reason="lot", priority=1, is_audit=0, now=now,
+            )
+        return "disputed"
     if clf.decision == "disputed":
         priority = 1 if clf.reason in ("multiple_items", "lot") else 3
         store.enqueue_review(
@@ -277,40 +364,26 @@ def reclassify_all(store: Store, cfg: config.AnalyticsConfig) -> dict[str, int]:
         FROM ads ORDER BY first_seen ASC
         """
     ).fetchall()
-    counts = {"total": len(rows), "accepted": 0, "disputed": 0, "rejected": 0}
-    accept = float(get_meta(store.connection, "threshold_accept", str(cfg.classifier.accept)))
-    reject = float(get_meta(store.connection, "threshold_reject", str(cfg.classifier.reject)))
-    tver = get_meta(store.connection, "threshold_version", cfg.classifier.threshold_version)
+    counts = {"total": len(rows), "accepted": 0, "disputed": 0, "rejected": 0, "parsed_children": 0}
     for row in rows:
         ad_id = row["ad_id"]
-        clf = classify.classify(
-            row["title"],
-            row["description"],
-            row["subcategory"],
-            accept=accept,
-            reject=reject,
-            threshold_version=tver,
-        )
-        store.apply_classification(ad_id, clf)
-        aggregate.link_life(store, ad_id, cfg.lifecycle)
-        aggregate.update_status_lifecycle(store, ad_id, cfg.lifecycle)
-        if clf.decision == "disputed":
-            priority = 1 if clf.reason in ("multiple_items", "lot") else 3
-            store.enqueue_review(
-                ad_id, source="disputed", reason=clf.reason, priority=priority, is_audit=0,
-            )
-        else:
-            # После обновления правил закрываем устаревшие открытые задачи disputed.
-            store.connection.execute(
-                "DELETE FROM review_queue WHERE ad_id = ? AND status = 'open' AND source = 'disputed'",
-                (ad_id,),
-            )
-            store.connection.commit()
-            if aggregate.should_audit(ad_id, cfg.audit.ratio):
-                store.enqueue_review(
-                    ad_id, source="audit", reason=f"audit:{clf.decision}", priority=10, is_audit=1,
-                )
-        counts[clf.decision] = counts.get(clf.decision, 0) + 1
+        if "#" in ad_id:
+            continue  # дочерние позиции лотов не переразмечаем как родителей
+        ad = {
+            "id": ad_id,
+            "title": row["title"],
+            "description": row["description"],
+            "params": [{"key": "subcategory", "value": {"key": row["subcategory"]}}],
+        }
+        before = store.connection.execute(
+            "SELECT COUNT(*) FROM ads WHERE ad_id LIKE ?", (ad_id + "#%",)
+        ).fetchone()[0]
+        decision = process_ad_record(store, cfg, ad)
+        after = store.connection.execute(
+            "SELECT COUNT(*) FROM ads WHERE ad_id LIKE ?", (ad_id + "#%",)
+        ).fetchone()[0]
+        counts["parsed_children"] += max(0, after - before)
+        counts[decision] = counts.get(decision, 0) + 1
     outliers = aggregate.recompute_outliers(store, cfg.outliers)
     counts["outliers"] = outliers["outliers"]
     counts["borderline"] = outliers["borderline"]

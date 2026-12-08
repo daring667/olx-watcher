@@ -176,6 +176,29 @@ CREATE TABLE IF NOT EXISTS entitlements (
 );
 
 CREATE INDEX IF NOT EXISTS entitlements_chat ON entitlements(chat_id, feature, expires_at);
+
+-- Этап 6 (техдолг): журнал суточной инвентаризации по региональным срезам.
+CREATE TABLE IF NOT EXISTS crawl_slices (
+    id             INTEGER PRIMARY KEY AUTOINCREMENT,
+    category_id    TEXT NOT NULL,
+    slice_url      TEXT NOT NULL,
+    estimated_total INTEGER,
+    seen_n         INTEGER NOT NULL DEFAULT 0,
+    complete       INTEGER NOT NULL DEFAULT 0,
+    created_at     REAL NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS crawl_runs (
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    category_id  TEXT NOT NULL,
+    started_at   REAL NOT NULL,
+    finished_at  REAL,
+    seen_n       INTEGER NOT NULL DEFAULT 0,
+    new_n        INTEGER NOT NULL DEFAULT 0,
+    gone_n       INTEGER NOT NULL DEFAULT 0,
+    complete     INTEGER NOT NULL DEFAULT 0,
+    note         TEXT
+);
 """
 
 # Колонки, добавленные после первого запуска. SQLite не умеет

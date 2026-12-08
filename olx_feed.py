@@ -188,7 +188,9 @@ def preview(session, url: str, exclude: str = "") -> dict:
     """
     from bs4 import BeautifulSoup
 
+    w.olx_budget_acquire("feed", "listing")
     response = session.get(url, timeout=25)
+    w.olx_budget_record("feed", "listing", getattr(response, "status_code", None), ok=getattr(response, "status_code", 200) < 400)
     response.raise_for_status()
     soup = BeautifulSoup(response.text, "html.parser")
     cards = w.extract_listings(url, response.text, 60)
@@ -315,7 +317,9 @@ def fetch_title(session, url: str) -> str:
     """Название поиска с русскими разделами; если OLX не ответил — по словам из ссылки."""
     from bs4 import BeautifulSoup
     try:
+        w.olx_budget_acquire("feed", "detail")
         response = session.get(url, timeout=25)
+        w.olx_budget_record("feed", "detail", getattr(response, "status_code", None), ok=getattr(response, "status_code", 200) < 400)
         response.raise_for_status()
         return watch_title(url, category_names(BeautifulSoup(response.text, "html.parser"), url))
     except Exception:
@@ -377,7 +381,12 @@ def make_session(proxy: str = "") -> impersonated.Session:
 
 
 def fetch_cards(session, search_url: str, page: int = 1) -> list[w.Listing]:
+    _started = time.monotonic()
+    w.olx_budget_acquire("feed", "listing")
     response = session.get(w.page_url(search_url, page), timeout=25)
+    w.olx_budget_record("feed", "listing", response.status_code,
+                        ok=response.status_code < 400,
+                        latency_ms=int((time.monotonic() - _started) * 1000))
     response.raise_for_status()
     return w.extract_listings(search_url, response.text, 60)
 

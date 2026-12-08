@@ -198,7 +198,12 @@ def clean_seller_name(raw: str | None) -> str | None:
 
 
 def fetch_details(session: requests.Session, listing: Listing) -> Listing:
+    _started = time.monotonic()
+    olx_budget_acquire("watcher", "detail")
     response = session.get(listing.url, timeout=25)
+    olx_budget_record("watcher", "detail", response.status_code,
+                      ok=response.status_code < 400,
+                      latency_ms=int((time.monotonic() - _started) * 1000))
     response.raise_for_status()
     soup = BeautifulSoup(response.text, "html.parser")
     description = ""
@@ -1177,10 +1182,73 @@ def load_config() -> dict:
     return yaml.safe_load(path.read_text(encoding="utf-8"))
 
 
+_BUDGET_CACHE: dict = {"at": 0.0, "cfg": None}
+
+
+def _analytics_budget_cfg() -> dict | None:
+    """Конфиг общего лимитера аналитики; None, пока контур выключен."""
+    now = time.monotonic()
+    if _BUDGET_CACHE["cfg"] is not None and now - _BUDGET_CACHE["at"] < 60:
+        return _BUDGET_CACHE["cfg"]
+    cfg = None
+    try:
+        raw = load_config().get("analytics") or {}
+        if raw.get("enabled"):
+            quota = raw.get("budget") or {}
+            db_rel = raw.get("db_path") or "data/analytics.sqlite3"
+            db_path = Path(db_rel)
+            if not db_path.is_absolute():
+                db_path = ROOT / db_path
+            cfg = {
+                "db_path": db_path,
+                "per_minute": float(quota.get("per_minute", 20.0)),
+                "burst": float(quota.get("burst", 5.0)),
+            }
+    except Exception:
+        cfg = None
+    _BUDGET_CACHE.update({"at": now, "cfg": cfg})
+    return cfg
+
+
+def olx_budget_acquire(service: str, kind: str) -> None:
+    """Берёт токен общего лимитера перед запросом к OLX (ошибки не роняют бота)."""
+    cfg = _analytics_budget_cfg()
+    if cfg is None:
+        return
+    try:
+        from analytics import budget as analytics_budget
+        analytics_budget.acquire(
+            service, kind, db_path=cfg["db_path"],
+            rate_per_min=cfg["per_minute"], burst=cfg["burst"], max_wait=120,
+        )
+    except Exception as error:
+        logging.debug("общий лимитер OLX недоступен: %s", error)
+
+
+def olx_budget_record(service: str, kind: str, status: int | None, ok: bool = True,
+                      latency_ms: int | None = None) -> None:
+    """Логирует запрос в общий бюджет; 403/429 ставит паузу всему контуру."""
+    cfg = _analytics_budget_cfg()
+    if cfg is None:
+        return
+    try:
+        from analytics import budget as analytics_budget
+        analytics_budget.record_request(
+            service, kind, status=status, latency_ms=latency_ms, ok=ok, db_path=cfg["db_path"],
+        )
+        if status in (403, 429):
+            analytics_budget.penalize(service, kind, status=status, db_path=cfg["db_path"])
+    except Exception as error:
+        logging.debug("общий лимитер OLX недоступен: %s", error)
+
+
 def debug_once(config: dict, count: int) -> None:
     session = olx_session()
     for search_url in config["search_urls"]:
-        response = session.get(search_url, timeout=25); response.raise_for_status()
+        olx_budget_acquire("watcher", "listing")
+        response = session.get(search_url, timeout=25)
+        olx_budget_record("watcher", "listing", response.status_code, ok=response.status_code < 400)
+        response.raise_for_status()
         for number, brief in enumerate(extract_listings(search_url, response.text, count), 1):
             listing = assess(fetch_details(session, brief), config)
             reason = evaluate(listing, config)
@@ -1348,7 +1416,12 @@ def main(debug_count: int | None = None) -> None:
                     page_number, cycle_ids, url_complete = 1, set(), True
                     while max_pages == 0 or page_number <= max_pages:
                         try:
+                            _started = time.monotonic()
+                            olx_budget_acquire("watcher", "listing")
                             response = session.get(page_url(search_url, page_number), timeout=25)
+                            olx_budget_record("watcher", "listing", response.status_code,
+                                              ok=response.status_code < 400,
+                                              latency_ms=int((time.monotonic() - _started) * 1000))
                             response.raise_for_status()
                             cards = extract_listings(search_url, response.text, int(config["max_candidates_per_search"]))
                         except NETWORK_ERRORS as error:

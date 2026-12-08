@@ -1,0 +1,15 @@
+[Unit]
+Description=OLX Analytics inventory (daily slices sweep)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User={{RUN_USER}}
+WorkingDirectory={{PROJECT_DIR}}
+UMask=0077
+ExecStart={{PROJECT_DIR}}/venv/bin/python -m analytics.inventory --once
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=olx-analytics-inventory
+TimeoutStartSec=2h

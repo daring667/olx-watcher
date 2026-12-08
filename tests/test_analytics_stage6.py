@@ -1,141 +1,188 @@
-"""Тесты этапа 6: калибровка порогов и теневая модель."""
+"""Тесты техдолга: общий бюджет в бот/ленту и инвентаризация срезами."""
 import dataclasses
-import json
+import time
 
-from analytics import calibrate, classify, config, model
+import olx_watcher as w
+from analytics import config, inventory
 from analytics.store import Store
 from tests.test_analytics_stage4 import make_ad, seed_classified
 
 
-def _insert_label(store, ad_id, decision, group, classifier_decision, score):
-    features = {"classifier_decision": classifier_decision, "confidence_raw": score}
-    store.connection.execute(
-        """
-        INSERT INTO labels(ad_id, decision, group_key, features_json, source, created_at)
-        VALUES(?, ?, ?, ?, 'audit', 1.0)
-        """,
-        (ad_id, decision, group, json.dumps(features)),
+def test_watcher_budget_acquire_record_and_penalize(tmp_path, monkeypatch):
+    db_path = tmp_path / "analytics.sqlite3"
+    monkeypatch.setattr(w, "_BUDGET_CACHE", {"at": 0.0, "cfg": None})
+    monkeypatch.setattr(w, "load_config", lambda: {
+        "analytics": {
+            "enabled": True,
+            "db_path": str(db_path),
+            "budget": {"per_minute": 6000, "burst": 10},
+        }
+    })
+
+    w.olx_budget_acquire("watcher", "listing")
+    w.olx_budget_record("watcher", "listing", 200, ok=True, latency_ms=12)
+    w.olx_budget_record("watcher", "listing", 429, ok=False)
+
+    with Store(db_path) as store:
+        rows = store.connection.execute(
+            "SELECT service, kind, status, ok FROM request_log ORDER BY id"
+        ).fetchall()
+        assert [(r["service"], r["kind"], r["status"]) for r in rows] == [
+            ("watcher", "listing", 200), ("watcher", "listing", 429),
+        ]
+        state = store.connection.execute(
+            "SELECT paused_until FROM rate_budget WHERE name='olx'"
+        ).fetchone()
+        assert state["paused_until"] > time.time()
+
+
+def test_watcher_budget_disabled_is_noop(monkeypatch):
+    monkeypatch.setattr(w, "_BUDGET_CACHE", {"at": 0.0, "cfg": None})
+    monkeypatch.setattr(w, "load_config", lambda: {"analytics": {"enabled": False}})
+    assert w._analytics_budget_cfg() is None
+    w.olx_budget_acquire("feed", "listing")  # не должно бросать
+
+
+def _cards_html(ids, total_text):
+    cards = "".join(
+        f'<div data-cy="l-card" id="{ad_id}"><a href="https://www.olx.kz/d/obyavlenie/x-ID{ad_id}.html">x</a></div>'
+        for ad_id in ids
     )
-    store.connection.commit()
+    return (
+        "<html><body>"
+        f'<span data-testid="total-count">{total_text}</span>'
+        f'<div data-testid="listing-grid">{cards}</div>'
+        "</body></html>"
+    )
 
 
-def test_calibrate_recommends_threshold(tmp_path):
+def test_inventory_slices_new_and_gone(monkeypatch, tmp_path):
     path = tmp_path / "analytics.sqlite3"
-    cfg = config.AnalyticsConfig(db_path=path)
+    cfg = dataclasses.replace(
+        config.AnalyticsConfig(),
+        enabled=True,
+        db_path=path,
+        collector=config.CollectorConfig(inventory_max_pages=3, inventory_max_details=10),
+        categories=(config.CategoryConfig(id="gpu", name="Видеокарты",
+                                           search_url="https://www.olx.kz/cat/videokarty/"),),
+    )
+    pages = {
+        "https://www.olx.kz/cat/videokarty/": _cards_html([], "Мы нашли более 1 000 объявлений"),
+        "https://www.olx.kz/cat/videokarty/alm/": _cards_html([1, 2], "Мы нашли 2 объявления"),
+        "https://www.olx.kz/cat/videokarty/kar/": _cards_html([], "Мы нашли 0 объявлений"),
+    }
+    # остальные регионы — пустые срезы по умолчанию
+
+    def fake_fetch_page(session, url, _cfg):
+        base = url.split("?page=")[0]
+        page_no = url.split("?page=")[1] if "?page=" in url else "1"
+        if page_no != "1":
+            return _cards_html([], "Мы нашли 2 объявления")
+        return pages.get(base, _cards_html([], "Мы нашли 0 объявлений"))
+
+    def fake_fetch_offer(session, ad_id, _cfg):
+        return make_ad(int(ad_id))
+
+    monkeypatch.setattr(inventory.collector, "_fetch_page", fake_fetch_page)
+    monkeypatch.setattr(inventory.collector, "_fetch_offer", fake_fetch_offer)
+
     with Store(path) as store:
-        # 12 корректных accepted (score .9), 2 ошибочных accepted (score .6),
-        # 10 rejected классификатором, из них 1 ложный (score .2)
-        n = 0
-        for _ in range(12):
-            n += 1
-            seed_classified(store, make_ad(n), now=100.0)
-            _insert_label(store, str(n), "accepted", "gpu/rtx3060", "accepted", 0.9)
-        for _ in range(2):
-            n += 1
-            seed_classified(store, make_ad(n), now=100.0)
-            _insert_label(store, str(n), "rejected", None, "accepted", 0.6)
-        for i in range(10):
-            n += 1
-            seed_classified(store, make_ad(n), now=100.0)
-            human = "accepted" if i == 0 else "rejected"
-            _insert_label(store, str(n), human, "gpu/rtx3060" if human == "accepted" else None, "rejected", 0.2)
+        # 1 уже известна, 3 активна но в инвентаризации не встретилась -> gone
+        seed_classified(store, make_ad(1), now=100.0)
+        seed_classified(store, make_ad(3), now=100.0)
+        store.connection.execute("UPDATE ads SET group_key='gpu/rtx3060/12gb' WHERE ad_id='3'")
+        store.connection.commit()
 
-        report = calibrate.build_report(store, cfg)
-        assert report["labels_with_classifier"] == 24
-        assert report["suggested_accept"] == 0.65
-        assert report["sufficient_data"] is False  # 24 < 30 — автоматически не применяем
+        result = inventory.collect_category(
+            store, cfg, cfg.categories[0], session=object(),
+        )
+        assert result["seen"] == 2
+        assert result["new"] == 1
+        assert result["gone"] == 1
+        assert result["complete"] == 1
 
-        version = calibrate.apply_thresholds(store, 0.65)
-        assert version.startswith("cal-")
-        from analytics.db import get_meta
-        assert get_meta(store.connection, "threshold_accept") == "0.65"
-        assert get_meta(store.connection, "threshold_version") == version
+        gone = store.connection.execute(
+            "SELECT status, exit_kind FROM ads WHERE ad_id='3'"
+        ).fetchone()
+        assert (gone["status"], gone["exit_kind"]) == ("removed", "sold_proxy")
+        assert store.connection.execute(
+            "SELECT COUNT(*) FROM crawl_slices WHERE complete=1"
+        ).fetchone()[0] >= 2
 
 
-def test_calibrate_insufficient_data(tmp_path):
-    path = tmp_path / "analytics.sqlite3"
-    with Store(path) as store:
-        seed_classified(store, make_ad(5), now=100.0)
-        _insert_label(store, "5", "accepted", "gpu/rtx3060", "accepted", 0.9)
-        report = calibrate.build_report(store, config.AnalyticsConfig(db_path=path))
-        assert report["sufficient_data"] is False
-        assert report["suggested_accept"] is None  # predicted < 10
+PRICE_LIST = """Монитор на 19 за 10000<br />
+Монитор на 20 за 15000<br />
+Оперативная память НОВАЯ ОЗУ DDR3 8 Гб цена 10 000<br />
+Процессор i3 2100 3.4 GHz на 1155 сокет за 4000<br />
+Процессор i5 3470 3.4 GHz на 1155 сокет за 12000<br />
+Процессор i7 3770 3.9 GHz на 1155 сокет за 25000<br />
+Материнская плата 1155 сокет цена 15000<br />
+Жесткий диск НОВЫЙ 1000 Гб цена 25000<br />
+Фото могу отправить в ватцап"""
 
 
-def _nb_rows():
-    rows = []
-    gpu_texts = [
-        "видеокарта rtx 3060 память геймерская",
-        "видеокарта gtx 1660 super охлаждение",
-        "видеокарта radeon rx 570 тихая",
-    ]
-    cpu_texts = [
-        "процессор intel core i5 сокет материнская плата",
-        "процессор ryzen 5 охлаждение кулер",
-        "процессор xeon серверный сокет",
-    ]
-    reject_texts = [
-        "куплю видеокарту дорого срочно",
-        "ремонт компьютеров настройка услугa",
-        "ноутбук продам чехол клавиатура",
-    ]
-    for text in gpu_texts * 12:
-        rows.append((model._tokens(text), "gpu"))
-    for text in cpu_texts * 12:
-        rows.append((model._tokens(text), "cpu"))
-    for text in reject_texts * 12:
-        rows.append((model._tokens(text), "reject"))
-    return rows
+def test_multilot_parse_items_from_real_listing():
+    from analytics import multilots
+    items, skipped = multilots.parse_items(PRICE_LIST)
+    by_group = {(i.classification.group_key, i.price) for i in items}
+    assert ("monitor/19", 10000) in by_group
+    assert ("monitor/20", 15000) in by_group
+    assert ("ram/ddr3/8gb", 10000) in by_group
+    assert ("cpu/intel-i5-3470", 12000) in by_group
+    assert ("cpu/intel-i7-3770", 25000) in by_group
+    assert any(i.price == 25000 and i.classification.group_key.startswith("hdd/") for i in items)
+    assert skipped == 0
+    assert multilots.is_multi(items)
 
 
-def test_shadow_model_train_predict_and_save(tmp_path):
-    artifact = model.train(_nb_rows())
-    assert artifact is not None
-    assert set(artifact["classes"]) == {"gpu", "cpu", "reject"}
-
-    pred = model.predict(artifact, "Видеокарта RTX 3060 охлаждение")
-    assert pred is not None and pred[0] == "gpu" and pred[1] > 0.5
-    pred_cpu = model.predict(artifact, "Процессор Ryzen сокет кулер")
-    assert pred_cpu is not None and pred_cpu[0] == "cpu"
-
-    target = tmp_path / "model.json"
-    model.save(artifact, target)
-    loaded = model.load(target)
-    assert loaded["classes"].keys() == artifact["classes"].keys()
-
-    # Мало данных — модель не обучается
-    assert model.train(_nb_rows()[:10]) is None
-
-
-def test_shadow_columns_and_collector_decision_unchanged(tmp_path, monkeypatch):
-    path = tmp_path / "analytics.sqlite3"
-    artifact = model.train(_nb_rows())
-    model_path = tmp_path / "analytics_model.json"
-    model.save(artifact, model_path)
-    monkeypatch.setattr(model, "MODEL_PATH", model_path)
-
-    cfg = dataclasses.replace(config.AnalyticsConfig(), enabled=True, db_path=path)
+def test_multilot_creates_children_and_excludes_parent(tmp_path):
     from analytics import collector
-    collector._SHADOW_CACHE.update({"mtime": None, "artifact": None})
+    path = tmp_path / "analytics.sqlite3"
+    cfg = dataclasses.replace(config.AnalyticsConfig(), enabled=True, db_path=path)
+    ad = make_ad(249221322, title="Процессор i3 i5 i7 материнская плата 775 блок питание 1155",
+                 price=5000, status="active")
+    ad["description"] = PRICE_LIST
 
     with Store(path) as store:
-        ad = make_ad(31)
         store.upsert_ad(ad, now=100.0)
         decision = collector.process_ad_record(store, cfg, ad, now=100.0)
-        row = store.connection.execute(
-            "SELECT decision, model_group, model_confidence FROM ads WHERE ad_id='31'"
-        ).fetchone()
-        assert decision == "accepted"
-        assert row["decision"] == "accepted"  # тень не меняет решение правил
-        assert row["model_group"] == "gpu"
-        assert row["model_confidence"] is not None
+        assert decision == "disputed"
 
-        # Без артефакта модельные колонки остаются пустыми, правила работают
-        model_path.unlink()
-        ad2 = make_ad(32)
-        store.upsert_ad(ad2, now=100.0)
-        collector.process_ad_record(store, cfg, ad2, now=100.0)
-        row2 = store.connection.execute(
-            "SELECT model_group FROM ads WHERE ad_id='32'"
+        parent = store.connection.execute(
+            "SELECT decision, decision_reason, in_stats FROM ads WHERE ad_id='249221322'"
         ).fetchone()
-        assert row2["model_group"] is None
+        assert (parent["decision"], parent["decision_reason"], parent["in_stats"]) == (
+            "disputed", "lot", 0,
+        )
+
+        children = store.connection.execute(
+            "SELECT ad_id, price, group_key, in_stats, decision FROM ads WHERE ad_id LIKE '249221322#%' ORDER BY price"
+        ).fetchall()
+        assert len(children) >= 6
+        assert all(c["decision"] == "accepted" and c["in_stats"] == 1 for c in children)
+        assert any(c["group_key"] == "cpu/intel-i5-3470" and c["price"] == 12000 for c in children)
+
+        # Полный разбор — родителя в очереди нет; повторный проход не плодит детей
+        assert store.connection.execute(
+            "SELECT COUNT(*) FROM review_queue WHERE ad_id='249221322' AND status='open'"
+        ).fetchone()[0] == 0
+        collector.process_ad_record(store, cfg, ad, now=200.0)
+        again = store.connection.execute(
+            "SELECT COUNT(*) FROM ads WHERE ad_id LIKE '249221322#%'"
+        ).fetchone()[0]
+        assert again == len(children)
+
+
+def test_single_item_ad_not_split(tmp_path):
+    from analytics import collector
+    path = tmp_path / "analytics.sqlite3"
+    cfg = dataclasses.replace(config.AnalyticsConfig(), enabled=True, db_path=path)
+    ad = make_ad(77, title="Видеокарта ASUS RTX 3060 12GB")
+    ad["description"] = "Продам видеокарту за 150000, состояние отличное."
+    with Store(path) as store:
+        store.upsert_ad(ad, now=100.0)
+        decision = collector.process_ad_record(store, cfg, ad, now=100.0)
+        assert decision == "accepted"
+        assert store.connection.execute(
+            "SELECT COUNT(*) FROM ads WHERE ad_id LIKE '77#%'"
+        ).fetchone()[0] == 0
