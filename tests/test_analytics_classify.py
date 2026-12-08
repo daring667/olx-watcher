@@ -148,3 +148,54 @@ def test_negated_wanted_not_rejected():
     assert c.decision == "accepted"
     assert c.intent == "sell"
 
+
+def test_real_olx_gpu_and_cpu_descriptions_not_hijacked():
+    # «жестко не эксплуатировалась» не должно распознаваться как HDD
+    rx570 = classify(
+        "Sapphire Pulse Rx 570",
+        "Видеокарта Sapphire Pulse Rx 570 8Gb. НЕ МАЙНИЛАСЬ, жестко не эксплуатировалась.<br />Цена 50к.",
+        "videokarty",
+    )
+    assert rx570.decision == "accepted"
+    assert rx570.group_key == "gpu/rx570/8gb"
+
+    # «мониторы 144/165/180 Гц» и «Комплектация: полная» в описании GPU не делают лот
+    rtx3080 = classify(
+        "RTX 3080 Gigabyte Gaming OC 10GB",
+        "Продаю видеокарту.<br />Отлично раскрывает мониторы 144/165/180 Гц для 2K (1440p).<br />Комплектация: [полная].",
+        "videokarty",
+    )
+    assert rtx3080.decision == "accepted"
+    assert rtx3080.group_key == "gpu/rtx3080/10gb"
+
+    # «Минимальная мощность блока питания: 450 Вт» в описании GPU не делает конфликт с PSU
+    gtx1660s = classify(
+        "Видеокарта GTX 1660 Super",
+        "Palit GTX 1660 Super 6 ГБ.<br />Минимальная мощность блока питания, не менее: 450 Вт",
+        "videokarty",
+    )
+    assert gtx1660s.decision == "accepted"
+    assert gtx1660s.group_key == "gpu/gtx1660-super/6gb"
+
+    # Ryzen 5 7500F + «Поддержка памяти: DDR5» + «В комплекте ничего нет»
+    ryzen7500f = classify(
+        "Продам камень Ryzen 5 7500F (реальному клиенту уступлю)",
+        "В комплекте ничего нет.<br />AMD Ryzen 5 7500F (OEM)<br />Сокет: AM5<br />Поддержка памяти: DDR5",
+        "protsessory",
+    )
+    assert ryzen7500f.decision == "accepted"
+    assert ryzen7500f.group_key == "cpu/ryzen5-7500f"
+
+    # Arc A770, Radeon 5700XT, неявный RTX 3060 Ti, R9 290, держатель видеокарты
+    assert classify("Видеокарта arc a770 16gb", None, "videokarty").group_key == "gpu/arc-a770/16gb"
+    assert classify("Видеокарта Radeon 5700XT 8GB Sapphire Nitro+", None, "videokarty").group_key == "gpu/rx5700-xt/8gb"
+    assert classify("Видеокарта ASUS 3060 TI 8G", None, "videokarty").group_key == "gpu/rtx3060-ti/8gb"
+    assert classify("Видеокарта R9 290", None, "videokarty").group_key == "gpu/r9-290"
+    assert classify("Держатель для видеокарты (Подставка 2-5 см)", None, "videokarty").decision == "rejected"
+
+    # Настоящий комплект в заголовке всё ещё disputed
+    combo = classify("Комплект am4: Ryzen 5600 + мать и башня", None, "materinskie-platy")
+    assert combo.decision == "disputed"
+    assert combo.reason == "multiple_items"
+
+

@@ -9,11 +9,12 @@
 """
 from __future__ import annotations
 
+import json
 import re
 from dataclasses import dataclass, field
 
 CLASSIFIER_VERSION = "rules-v1"
-RULES_VERSION = "2026-12-08.1"
+RULES_VERSION = "2026-12-08.2"
 THRESHOLD_VERSION = "start-1"
 
 DEFAULT_ACCEPT = 0.75
@@ -25,13 +26,15 @@ GROUP_NAMES = {
     "mb": "Материнская плата",
     "ram": "Память",
     "storage": "Накопитель",
+    "ssd": "Накопитель",
+    "hdd": "Накопитель",
     "psu": "Блок питания",
     "case": "Корпус",
     "cooling": "Охлаждение",
     "monitor": "Монитор",
 }
 
-PRIMARY_GROUPS = {"gpu", "cpu", "mb", "ram", "storage", "psu", "monitor"}
+PRIMARY_GROUPS = {"gpu", "cpu", "mb", "ram", "storage", "ssd", "hdd", "psu", "monitor"}
 
 SUBCATEGORY_GROUPS = {
     "videokarty": "gpu",
@@ -57,27 +60,40 @@ INTENT_PATTERNS = (
 )
 
 LOT = re.compile(r"\b(оптом|опт|лот|лотом|пачкой|за все|все вместе)\b")
-BUNDLE = re.compile(r"\b(с процессором|плюс процессор|в комплекте с|вместе с|комплект\w*)\b")
+BUNDLE = re.compile(r"\b(с процессором|плюс процессор|в комплекте с|вместе с|мать\s*\+\s*проц|проц\s*\+\s*мать)\b")
 
 COMPONENT_NOUN = re.compile(
     r"\b(видеокарт\w*|видюх\w*|процессор\w*|материнск\w*|материнк\w*|"
     r"озу|оперативн\w* памят\w*|ssd|hdd|nvme|накопител\w*|блок\w* питани\w*|"
     r"корпус\w*|кулер\w*|вентилятор\w*|охлаждени\w*|монитор\w*|"
-    r"материнская плата|жестк\w* диск\w*)\b"
+    r"материнская плата|жестк\w*\s+диск\w*)\b"
 )
 
 VENDOR_GPU = re.compile(
     r"\b(asus|msi|gigabyte|aorus|palit|zotac|sapphire|powercolor|"
     r"evga|inno3d|pny|colorful|galax|kfa2|manli|his|xfx|leadtek|"
-    r"gainward|asus rog|tuf|strix)\b"
+    r"gainward|asus rog|tuf|strix|nvidia|geforce|radeon)\b"
 )
 
-GPU_MODEL = re.compile(r"\b(rtx|gtx|rx|arc)\s?([1-9]\d{2,3})\s?(ti\s?super|super|ti|xtx|xt|gre)?\b")
+GPU_MODEL = re.compile(
+    r"\b(rtx|gtx|rx|radeon|gt)\s?([1-9]\d{2,3})\s?(ti\s?super|super|ti|xtx|xt|gre|m)?\b"
+)
+GPU_ARC = re.compile(r"\barc\s?([ab]\d{3})\b")
+GPU_RADEON_R = re.compile(r"\b(r[579])\s?(\d{3})\s?(x)?\b")
+GPU_IMPLICIT = re.compile(
+    r"\b(5090|5080|5070|5060|4090|4080|4070|4060|3090|3080|3070|3060|3050|"
+    r"2080|2070|2060|1660|1650|1080|1070|1060|1050|6900|6800|6700|6600|7900|7800|7700|7600|5700|5600)"
+    r"\s?(ti\s?super|super|ti|xtx|xt|gre)?\b"
+)
 GPU_NOUN = re.compile(r"\b(видеокарт\w*|видюх\w*|графическ\w* карт\w*|gpu)\b")
-MEMORY_GB = re.compile(r"\b(\d{1,2})\s?(?:gb|гб)\b")
+GPU_ACCESSORY = re.compile(
+    r"^(держател\w*|подставк\w*|кронштейн\w*|райзер\w*|переходник\w*|удлинител\w*|кабел\w*|шлейф\w*)\b"
+    r"|\b(держател\w*|подставк\w*|кронштейн\w*|райзер\w*)\s+для\s+(видеокарт|видюх|gpu)"
+)
+MEMORY_GB = re.compile(r"\b(\d{1,2})\s?(?:gb|гб|g)\b")
 
-INTEL_CPU = re.compile(r"\bi\s?([3579])\s?(\d{4,5})\s?(kf|ks|k|f|t|g)?\b")
-RYZEN_CPU = re.compile(r"\bryzen\s?([3579])\s?(\d{4})\s?(x3d|xt|ge|x|g|af)?\b")
+INTEL_CPU = re.compile(r"\bi\s?([3579])\s?(\d{4,5})\s?(kf|ks|xe|k|f|t|g|x)?\b")
+RYZEN_CPU = re.compile(r"\bryzen\s?(?:([3579])\s?)?([1-9]\d{3})\s?(x3d|xt|ge|gt|x|g|f|af|t)?\b")
 XEON_OLD = re.compile(r"\bxeon\s?(e[357])\s?(\d{4})\s?(v\d)?\b")
 XEON_NEW = re.compile(r"\bxeon\s?(silver|gold|platinum)\s?(\d{4})\b")
 CPU_NOUN = re.compile(r"\b(процессор\w*|cpu)\b")
@@ -91,9 +107,9 @@ DDR = re.compile(r"\bddr\s?([2345])\b")
 FREQ = re.compile(r"\b(\d{3,4})\s?(mhz|мгц)\b")
 KIT = re.compile(r"\b([2-4])\s?x\s?(\d{1,2})\b")
 
-STORAGE_NOUN = re.compile(r"\b(ssd|hdd|nvme|накопител\w*|m\.2|жестк\w*)\b")
+STORAGE_NOUN = re.compile(r"\b(ssd|hdd|nvme|накопител\w*|m\.2|жестк\w*\s+диск\w*)\b")
 SSD = re.compile(r"\b(ssd|nvme|m\.2)\b")
-HDD = re.compile(r"\b(hdd|жестк\w*)\b")
+HDD = re.compile(r"\b(hdd|жестк\w*\s+диск\w*)\b")
 CAPACITY = re.compile(r"\b(\d+(?:\.\d+)?)\s?(tb|тб|gb|гб)\b")
 
 PSU_NOUN = re.compile(r"\b(блок\w* питани\w*|бп|psu)\b")
@@ -133,6 +149,11 @@ class Match:
     def prefix(self) -> str:
         return self.group_key.split("/", 1)[0]
 
+    @property
+    def category_prefix(self) -> str:
+        p = self.prefix
+        return "storage" if p in ("ssd", "hdd") else p
+
 
 @dataclass
 class Classification:
@@ -150,7 +171,6 @@ class Classification:
     threshold_version: str = THRESHOLD_VERSION
 
     def as_json(self) -> str:
-        import json
         return json.dumps({
             "group_key": self.group_key, "group_name": self.group_name,
             "decision": self.decision, "reason": self.reason,
@@ -164,7 +184,8 @@ class Classification:
 
 
 def normalize(text: str | None) -> str:
-    value = (text or "").lower().replace("ё", "е")
+    value = re.sub(r"<[^>]+>", " ", text or "")
+    value = value.lower().replace("ё", "е")
     value = value.replace('"', " inch ").replace("''", " inch ")
     value = re.sub(r"[^0-9a-zа-я./]+", " ", value)
     return re.sub(r"\s+", " ", value).strip()
@@ -175,13 +196,30 @@ def _memory(values: list[str]) -> int | None:
     return distinct.pop() if len(distinct) == 1 else None
 
 
-def _canonical(*parts: str | None) -> str:
-    return "-".join(str(part).strip().lower().replace(" ", "") for part in parts if part)
+def _extract_gpu_models(text: str, *, allow_implicit: bool) -> list[tuple[str, str]]:
+    found: list[tuple[str, str]] = []
+    for brand, number, suffix in GPU_MODEL.findall(text):
+        prefix = "rx" if brand == "radeon" else brand
+        found.append((f"{prefix}{number}", suffix or ""))
+    for model_code in GPU_ARC.findall(text):
+        found.append((f"arc-{model_code}", ""))
+    for r_series, number, suffix in GPU_RADEON_R.findall(text):
+        found.append((f"{r_series}-{number}", suffix or ""))
+    if not found and allow_implicit:
+        for number, suffix in GPU_IMPLICIT.findall(text):
+            brand = "rx" if int(number) >= 5600 else ("gtx" if int(number) < 2000 else "rtx")
+            found.append((f"{brand}{number}", suffix or ""))
+    return found
 
 
-def detect_gpu(text: str) -> Match | None:
-    models = GPU_MODEL.findall(text)
+def detect_gpu(text: str, *, subcategory: str | None = None) -> Match | None:
+    if GPU_ACCESSORY.search(text):
+        return Match("gpu/accessory", GROUP_NAMES["gpu"], 0.35,
+                     evidence=["аксессуар для видеокарты"])
     noun = GPU_NOUN.search(text)
+    vendor_match = VENDOR_GPU.search(text)
+    allow_implicit = bool(noun or vendor_match or subcategory == "videokarty")
+    models = _extract_gpu_models(text, allow_implicit=allow_implicit)
     if not models and not noun:
         return None
     # «Кулер для видеокарты RTX 3060» — аксессуар, а не карта.
@@ -192,14 +230,13 @@ def detect_gpu(text: str) -> Match | None:
         return Match("gpu/other", GROUP_NAMES["gpu"], 0.5,
                      evidence=["видеокарта без модели"])
 
-    distinct = {f"{brand}{number}" for brand, number, suffix in models}
+    distinct = {base for base, _ in models}
     if len(distinct) > 1:
-        # «3060 или 3070», «продам 3080/3090» — цену такой карточки не сравнить.
         return Match("gpu/multiple", GROUP_NAMES["gpu"], 0.5,
                      evidence=[f"модели: {', '.join(sorted(distinct))}"])
 
-    brand, number, suffix = models[0]
-    model = f"{brand}{number}" + (f"-{suffix.replace(' ', '')}" if suffix else "")
+    base, suffix = models[0]
+    model = base + (f"-{suffix.replace(' ', '')}" if suffix else "")
     memory = _memory(MEMORY_GB.findall(text))
     key = f"gpu/{model}" + (f"/{memory}gb" if memory else "")
 
@@ -208,7 +245,6 @@ def detect_gpu(text: str) -> Match | None:
     if noun:
         confidence += 0.1
         evidence.append("слово «видеокарта»")
-    vendor_match = VENDOR_GPU.search(text)
     if vendor_match:
         confidence += 0.04
         evidence.append("вендор")
@@ -240,7 +276,8 @@ def detect_cpu(text: str) -> Match | None:
         model = f"intel-i{family}-{number}{suffix or ''}"
     elif ryzen:
         family, number, suffix = ryzen.groups()
-        model = f"ryzen{family}-{number}{suffix or ''}"
+        prefix = f"ryzen{family}" if family else "ryzen"
+        model = f"{prefix}-{number}{suffix or ''}"
     elif xeon_old:
         family, number, version = xeon_old.groups()
         model = f"xeon-{family}-{number}{version or ''}"
@@ -482,22 +519,20 @@ def detect_monitor(text: str) -> Match | None:
     return Match(key, GROUP_NAMES["monitor"], min(confidence, 0.98), attributes, evidence)
 
 
-DETECTORS = (
-    detect_gpu,
-    detect_cpu,
-    detect_motherboard,
-    detect_ram,
-    detect_storage,
-    detect_psu,
-    detect_monitor,
-    detect_case,
-    detect_cooling,
-)
-
-
-def detect(text: str) -> list[Match]:
+def detect(text: str, *, subcategory: str | None = None) -> list[Match]:
     matches = []
-    for detector in DETECTORS:
+    detectors = (
+        lambda t: detect_gpu(t, subcategory=subcategory),
+        detect_cpu,
+        detect_motherboard,
+        detect_ram,
+        detect_storage,
+        detect_psu,
+        detect_monitor,
+        detect_case,
+        detect_cooling,
+    )
+    for detector in detectors:
         found = detector(text)
         if found:
             matches.append(found)
@@ -512,6 +547,20 @@ def _intent(text: str) -> str:
     return "sell"
 
 
+def _conflicts(matches: list[Match], primary: Match | None, text: str) -> list[str]:
+    if not primary:
+        return []
+    result = []
+    for match in matches:
+        if match is primary:
+            continue
+        if match.prefix not in PRIMARY_GROUPS or match.category_prefix == primary.category_prefix:
+            continue
+        if match.confidence >= 0.8 or (BUNDLE.search(text) and match.confidence >= 0.5):
+            result.append(match.group_name)
+    return result
+
+
 def classify(
     title: str | None,
     description: str | None = None,
@@ -522,25 +571,45 @@ def classify(
     threshold_version: str = THRESHOLD_VERSION,
 ) -> Classification:
     """Возвращает решение по объявлению. Без сети и без базы — чистая функция."""
-    text = normalize(f"{title or ''} {description or ''}")
-    intent = _intent(text)
-    matches = detect(text)
+    title_norm = normalize(title)
+    full_norm = normalize(f"{title or ''} {description or ''}")
+    intent = _intent(full_norm)
 
-    best = matches[0] if matches else None
-    conflicts = []
-    if best:
-        for match in matches[1:]:
-            if match.prefix not in PRIMARY_GROUPS or match.prefix == best.prefix:
-                continue
-            if match.confidence >= 0.8 or (BUNDLE.search(text) and match.confidence >= 0.5):
-                conflicts.append(match.group_name)
+    title_matches = detect(title_norm, subcategory=subcategory)
+    full_matches = detect(full_norm, subcategory=subcategory)
 
-    if best and subcategory:
-        expected = SUBCATEGORY_GROUPS.get(subcategory)
-        if expected and best.prefix == expected:
+    # Приоритет заголовка: если сам заголовок однозначно задаёт группу (особенно
+    # при совпадении с подкатегорией), спецификации в описании («БП 450 Вт»,
+    # «раскрывает монитор 144 Гц», «DDR5») не должны превращать товар в лот.
+    title_primary = [m for m in title_matches if m.prefix in PRIMARY_GROUPS]
+    expected_sub = SUBCATEGORY_GROUPS.get(subcategory or "")
+    single_title = len(title_primary) == 1 and title_primary[0].confidence >= 0.72
+    if not single_title and expected_sub and len(title_primary) == 1:
+        single_title = title_primary[0].category_prefix == expected_sub
+
+    if single_title:
+        anchor = title_primary[0]
+        # Пробуем уточнить атрибуты/модель по полному тексту той же категории,
+        # но если в описании перечислено несколько моделей этой же группы —
+        # доверяем одиночному заголовку, если заголовок уже содержит конкретную модель.
+        same_cat = [m for m in full_matches if m.category_prefix == anchor.category_prefix]
+        if same_cat and not (
+            not anchor.group_key.endswith("/other") and same_cat[0].group_key.endswith("/multiple")
+        ):
+            best = same_cat[0] if same_cat[0].confidence >= anchor.confidence else anchor
+        else:
+            best = anchor
+        conflicts = _conflicts(title_matches, best, title_norm)
+    else:
+        matches = full_matches
+        best = matches[0] if matches else None
+        conflicts = _conflicts(matches, best, full_norm)
+
+    if best and expected_sub:
+        if best.category_prefix == expected_sub:
             best.confidence = min(0.98, best.confidence + 0.05)
             best.evidence.append("подкатегория OLX совпала")
-        elif expected and best.confidence < 0.85:
+        elif best.confidence < 0.85:
             best.confidence = max(0.0, best.confidence - 0.05)
 
     def result(decision: str, reason: str, confidence: float,
@@ -566,14 +635,14 @@ def classify(
         return result("rejected", "parts", 0.88, None)
 
     if best is None:
-        if COMPONENT_NOUN.search(text):
+        if COMPONENT_NOUN.search(full_norm):
             return result("disputed", "unknown_group", 0.4, None)
         return result("rejected", "not_component", 0.2, None)
 
     if conflicts:
-        primary = next((match for match in matches if match.prefix in PRIMARY_GROUPS), best)
+        primary = next((m for m in (title_matches if single_title else full_matches) if m.prefix in PRIMARY_GROUPS), best)
         return result("disputed", "multiple_items", primary.confidence, primary)
-    if LOT.search(text):
+    if LOT.search(full_norm):
         return result("disputed", "lot", best.confidence, best)
 
     if best.confidence >= accept:

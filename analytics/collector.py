@@ -272,10 +272,17 @@ def reclassify_all(store: Store, cfg: config.AnalyticsConfig) -> dict[str, int]:
             store.enqueue_review(
                 ad_id, source="disputed", reason=clf.reason, priority=priority, is_audit=0,
             )
-        elif clf.decision in ("accepted", "rejected") and aggregate.should_audit(ad_id, cfg.audit.ratio):
-            store.enqueue_review(
-                ad_id, source="audit", reason=f"audit:{clf.decision}", priority=10, is_audit=1,
+        else:
+            # После обновления правил закрываем устаревшие открытые задачи disputed.
+            store.connection.execute(
+                "DELETE FROM review_queue WHERE ad_id = ? AND status = 'open' AND source = 'disputed'",
+                (ad_id,),
             )
+            store.connection.commit()
+            if aggregate.should_audit(ad_id, cfg.audit.ratio):
+                store.enqueue_review(
+                    ad_id, source="audit", reason=f"audit:{clf.decision}", priority=10, is_audit=1,
+                )
         counts[clf.decision] = counts.get(clf.decision, 0) + 1
     outliers = aggregate.recompute_outliers(store, cfg.outliers)
     counts["outliers"] = outliers["outliers"]
