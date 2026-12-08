@@ -143,6 +143,17 @@ def analytics_problems(cfg=None) -> list[str]:
                 if stale_days > 2:
                     problems.append(f"аналитика: дневные агрегаты устарели на {stale_days} дн.")
 
+        if "ads" in tables and "group_key" in {r[1] for r in connection.execute("PRAGMA table_info(ads)")}:
+            try:
+                from analytics.quality import scan_summary
+                suspicious = scan_summary(connection)
+                if suspicious["brand_mismatch"]:
+                    problems.append(
+                        f"аналитика: несовпадение бренда у {suspicious['brand_mismatch']} объявлений"
+                    )
+            except Exception:
+                pass
+
         if "request_log" in tables:
             failures = connection.execute(
                 "SELECT COUNT(*) FROM request_log "

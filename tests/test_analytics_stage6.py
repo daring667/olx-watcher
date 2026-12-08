@@ -244,3 +244,37 @@ def test_dashboard_settings_and_filters(tmp_path, monkeypatch):
     bad = client.post("/analytics/settings", data={"collect_interval_seconds": "10"},
                       headers={"Origin": "http://localhost"})
     assert bad.status_code == 400
+
+
+def test_quality_scan_finds_suspects(tmp_path):
+    from analytics import quality
+    path = tmp_path / "analytics.sqlite3"
+    note = time.time()
+    with Store(path) as store:
+        # GT 7600 ошибочно в rx7600 (старая ошибка правил)
+        bad = make_ad(901, title="Видиокарта MSI GeForce 7600 GT", price=2000)
+        store.upsert_ad(bad, now=note)
+        store.connection.execute("UPDATE ads SET group_key='gpu/rx7600', decision='accepted', in_stats=1 WHERE ad_id='901'")
+        # Неявная модель: группа выведена из голого числа
+        impl = make_ad(902, title="Видеокарта 3060 Ti 8Gb Gainward", price=150000)
+        store.upsert_ad(impl, now=note)
+        store.connection.execute("UPDATE ads SET group_key='gpu/rtx3060-ti/8gb', decision='accepted', in_stats=1 WHERE ad_id='902'")
+        # Лот с прайсом, но без детей и в disputed
+        lot = make_ad(903, title="Процессоры разные", price=5000)
+        lot["description"] = PRICE_LIST
+        store.upsert_ad(lot, now=note)
+        store.connection.execute("UPDATE ads SET group_key='cpu/other', decision='disputed', decision_reason='lot', in_stats=0 WHERE ad_id='903'")
+        # Корректная карточка не должна попадать ни в один паттерн
+        ok = make_ad(904, title="Видеокарта ASUS RTX 3060 12GB")
+        seed_classified(store, ok, now=note)
+        store.connection.commit()
+
+        result = quality.scan(store)
+        assert "901" in result["brand_mismatch"]["examples"]
+        assert "902" in result["implicit_gpu"]["examples"]
+        assert "903" in result["lot_unparsed"]["examples"]
+        for data in result.values():
+            assert "904" not in data["examples"]
+
+        summary = quality.scan_summary(store)
+        assert summary["suspicious_total"] >= 3

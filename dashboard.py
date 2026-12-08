@@ -98,6 +98,11 @@ form.inline{display:inline-flex;gap:6px;align-items:center;flex-wrap:wrap;margin
 .reason b{display:block;font-size:18px}
 details.reason summary{cursor:pointer;list-style:none}details.reason summary::-webkit-details-marker{display:none}
 .subs{display:flex;flex-direction:column;margin-top:6px;max-height:260px;overflow:auto}.subs a{padding:3px 0;font-size:13px}
+.field{display:flex;flex-direction:column;gap:4px;margin-bottom:10px}
+.field label{font-size:12px;font-weight:600;color:var(--text-2)}
+.field textarea{width:100%;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12.5px;line-height:1.4}
+.presets{display:flex;gap:6px;flex-wrap:wrap;margin-top:4px}
+.presets button{padding:3px 9px;font-size:12px}
 tr.gone td{opacity:.5}
 .empty{padding:28px;text-align:center;color:var(--muted)}
 @media(max-width:900px){.layout{display:block}aside{position:static;width:auto;height:auto;display:flex;overflow-x:auto;padding:10px;gap:4px;border-right:0;border-bottom:1px solid var(--line)}
@@ -137,7 +142,8 @@ NAV = [
                         ("/searches", "🔎", "Поиски"), ("/deliveries", "📨", "Отправленное"), ("/events", "🧾", "Журнал")]),
     ("🎮 Личный режим", [("/gpu", "🚫", "Отсеянные"), ("/gpu/passed", "✅", "Прошли фильтр"),
                          ("/gpu/today", "🆕", "За сегодня"), ("/gpu/mining", "⛏", "Майнинговые"),
-                         ("/gpu/market", "📈", "Рынок"), ("/gpu/all", "📋", "Все объявления")]),
+                         ("/gpu/market", "📈", "Рынок"), ("/gpu/all", "📋", "Все объявления"),
+                         ("/gpu/settings", "⚙️", "Настройки поиска")]),
     ("📊 Аналитика", [("/analytics", "📈", "Рынок"), ("/analytics/queue", "🗂", "Очередь проверки"),
                       ("/analytics/quality", "🎯", "Качество данных"), ("/analytics/settings", "⚙", "Настройки сбора")]),
 ]
@@ -168,11 +174,13 @@ def layout(title: str, active: str, body: str, subtitle: str = "") -> str:
 
 # --- Данные -----------------------------------------------------------------
 def connect() -> sqlite3.Connection:
+    DB.parent.mkdir(parents=True, exist_ok=True)
     con = sqlite3.connect(DB, timeout=10)
     # Бот пишет в базу почти непрерывно. Без WAL читатель и писатель встают
     # в очередь друг к другу и ловят "database is locked".
     con.execute("PRAGMA journal_mode=WAL")
     con.row_factory = sqlite3.Row
+    con.execute("CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
     # Колонки заводит бот при старте, но панель может подняться раньше него —
     # тогда без этой проверки все страницы падали бы на отсутствующем столбце.
     if table_exists(con, "ads"):
@@ -824,7 +832,7 @@ def gpu_listing(title: str, active: str, where: str, params: list, show_reason: 
                f"<button>Показать</button></form></div>")
     state = ("<span class='pill warn'>⏸ на паузе — снять: /menu в Telegram</span>" if paused and paused[0] == "1"
              else "<span class='pill good'>● работает</span>")
-    subtitle = f"Личный обход видеокарт {state} · последнее объявление {ago(last)} · показано {len(rows)}"
+    subtitle = f"Личный обход {state} · последнее объявление {ago(last)} · показано {len(rows)} · <a href='/gpu/settings'>настройки поиска</a>"
     return layout(title, active, before + toolbar + rows_table(rows, notes, show_reason, sort, direction), subtitle)
 
 
@@ -1356,6 +1364,706 @@ def analytics_settings_save():
             set_meta(store.connection, key, value)
         store.connection.commit()
     return back("/analytics/settings", "Настройки сбора сохранены")
+
+
+# --- ⚙️ Настройки личного поиска -------------------------------------------------
+PERSONAL_KEYWORD_FIELDS = [
+    ("required_any_keywords", "Обязательные слова (заголовок и описание)",
+     "Хотя бы одно слово должно встречаться в тексте. Если список пуст — подходят все объявления в выдаче по цене."),
+    ("model_number_keywords", "Номера моделей (только заголовок)",
+     "Например: 3060, 4070 — ловит объявления без слова NVIDIA/GeForce."),
+    ("excluded_any_keywords", "Исключить комплектующие / аксессуары (только заголовок)",
+     "Например: кулер, вентилятор, чехол, кабель, запчасти."),
+    ("hard_excluded_keywords", "Жёсткие стоп-слова (заголовок и описание)",
+     "Исключает объявление при совпадении в любом месте: ноутбук, нерабочая, на запчасти."),
+    ("foreign_vendor_keywords", "Чужие вендоры (только заголовок)",
+     "Например: radeon, rx, amd — отсекает чужие марки, кроме сборных лотов."),
+    ("outdated_keywords", "Устаревшие модели (только заголовок)",
+     "Названия старых моделей, которые не ловятся правилом серий."),
+    ("mining_keywords", "Майнинговые метки ⛏ (только заголовок)",
+     "Не отсекает объявления, а помечает их значком ⛏ и кладёт в раздел «Майнинговые»."),
+    ("risk_keywords", "Слова риска ⚠️ (заголовок и описание)",
+     "Не отсекает объявления, а добавляет предупреждение о рисках (артефакт, ремонт…)."),
+]
+
+
+def _personal_base_config() -> dict:
+    from olx_watcher import load_config
+    try:
+        return load_config() or {}
+    except SystemExit:
+        return {}
+
+
+def _personal_storage():
+    from olx_watcher import Storage
+    return Storage(DB)
+
+
+def _load_meta_json(storage, key: str, expected_type: type):
+    raw = storage.setting(key, "")
+    if not raw:
+        return expected_type()
+    try:
+        parsed = json.loads(raw)
+        return parsed if isinstance(parsed, expected_type) else expected_type()
+    except ValueError:
+        return expected_type()
+
+
+def _save_meta_json(storage, key: str, value) -> None:
+    storage.set_setting(key, json.dumps(value, ensure_ascii=False))
+
+
+def _parse_words_field(raw: str) -> list[str]:
+    import re
+    seen: set[str] = set()
+    out: list[str] = []
+    for part in re.split(r"[\n,]+", raw or ""):
+        word = part.strip()
+        if word and word.casefold() not in seen:
+            seen.add(word.casefold())
+            out.append(word)
+    return out
+
+
+def _parse_urls_field(raw: str) -> list[str]:
+    out: list[str] = []
+    for line in (raw or "").splitlines():
+        url = line.strip()
+        if url.startswith(("http://", "https://")) and url not in out:
+            out.append(url)
+    return out
+
+
+def _parse_models_field(raw: str) -> list[dict]:
+    import re
+    models: list[dict] = []
+    for line in (raw or "").splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        parts = [p.strip() for p in re.split(r"[|;]", line)]
+        if len(parts) < 3:
+            parts = [p.strip() for p in line.split(",")]
+        if len(parts) < 3 or not parts[0]:
+            continue
+        try:
+            exc = int(re.sub(r"\D", "", parts[1]))
+            norm = int(re.sub(r"\D", "", parts[2]))
+        except ValueError:
+            continue
+        models.append({"name": parts[0], "excellent_max": exc, "normal_max": norm})
+    return models
+
+
+def _format_models_field(models: list[dict]) -> str:
+    return "\n".join(
+        f"{m.get('name', '')} | {m.get('excellent_max', 0)} | {m.get('normal_max', 0)}"
+        for m in (models or []) if m.get("name")
+    )
+
+
+def _slugify_profile(name: str) -> str:
+    import re
+    table_tr = str.maketrans({
+        "а": "a", "б": "b", "в": "v", "г": "g", "д": "d", "е": "e", "ё": "e",
+        "ж": "zh", "з": "z", "и": "i", "й": "y", "к": "k", "л": "l", "м": "m",
+        "н": "n", "о": "o", "п": "p", "р": "r", "с": "s", "т": "t", "у": "u",
+        "ф": "f", "х": "h", "ц": "ts", "ч": "ch", "ш": "sh", "щ": "sch", "ъ": "",
+        "ы": "y", "ь": "", "э": "e", "ю": "yu", "я": "ya",
+    })
+    slug = name.lower().translate(table_tr)
+    slug = re.sub(r"[^a-z0-9_-]+", "-", slug).strip("-_")
+    return slug[:32] or f"p{int(time.time())}"
+
+
+def _render_personal_settings(selected_profile: str = "", sandbox_result: str = "",
+                              sandbox_values: dict | None = None) -> str:
+    import olx_feed
+    import olx_watcher
+
+    base_cfg = _personal_base_config()
+    storage = _personal_storage()
+    try:
+        eff = olx_watcher.effective_config(base_cfg, storage)
+        paused = storage.setting("watcher_paused", "0") == "1"
+        last_cycle = _load_meta_json(storage, "personal_last_cycle", dict)
+        custom_profiles = _load_meta_json(storage, "personal_profiles", list)
+        custom_ids = {p.get("id") for p in custom_profiles if isinstance(p, dict)}
+        base_ids = {p.get("id") for p in (base_cfg.get("profiles") or []) if isinstance(p, dict)}
+        counts = {"total": 0, "passed": 0, "fav": 0}
+        if table_exists(storage.connection, "ads"):
+            counts["total"] = storage.connection.execute("SELECT COUNT(*) FROM ads").fetchone()[0]
+            counts["passed"] = storage.connection.execute(
+                "SELECT COUNT(*) FROM ads WHERE reject_reason = ''").fetchone()[0]
+            counts["fav"] = storage.connection.execute(
+                "SELECT COUNT(*) FROM ads WHERE status = 'interested'").fetchone()[0]
+    finally:
+        storage.close()
+
+    profiles = eff.get("profiles") or [{"id": "gpu", "name": "Видеокарты", "enabled": True}]
+    by_id = {p["id"]: p for p in profiles}
+    pid = selected_profile if selected_profile in by_id else profiles[0]["id"]
+    active_profile = by_id[pid]
+    merged_profile = olx_watcher.merge_profile(eff, active_profile)
+
+    poll_sec = int(eff.get("poll_interval_seconds", 3600))
+    poll_human = f"{poll_sec // 3600} ч {(poll_sec % 3600) // 60} мин" if poll_sec >= 3600 else f"{poll_sec // 60} мин"
+    max_price = int(eff.get("max_price_kzt", 50000))
+    max_pages = int(eff.get("max_pages_per_search", 0))
+    page_delay = float(eff.get("page_delay_seconds", 1.5))
+    max_cand = int(eff.get("max_candidates_per_search", 60))
+    missing_lim = int(eff.get("missing_cycles_before_gone", 3))
+    summary_time = str(eff.get("daily_summary_time", "21:00"))
+    notify_first = bool(eff.get("notify_existing_on_first_run", False))
+
+    last_info = (f"{ago(last_cycle['at'])}" if last_cycle.get("at") else "ещё не было")
+    last_detail = (
+        f"просмотрено {last_cycle.get('scanned', 0)}, новых {last_cycle.get('new', 0)}, "
+        f"подходит {last_cycle.get('matched', 0)}, {last_cycle.get('duration', 0)} с"
+        if last_cycle.get("at") else "данные появятся после завершения цикла"
+    )
+    enabled_count = sum(1 for p in profiles if p.get("enabled", True))
+    passed_detail = f"из {num(counts['total'])} · избранное: {num(counts['fav'])}"
+    tiles = (
+        f"<div class='grid g4'>"
+        f"{tile('Статус обхода', '⏸ На паузе' if paused else '● Работает', f'профилей активно: {enabled_count} из {len(profiles)}', hero=not paused)}"
+        f"{tile('Частота и потолок', poll_human, f'общий потолок: {money(max_price)}')}"
+        f"{tile('Последний прогон', last_info, last_detail)}"
+        f"{tile('В личной базе', num(counts['passed']), passed_detail, href='/gpu/passed')}"
+        f"</div>"
+    )
+
+    actions_bar = (
+        f"<div class=toolbar style='margin-top:12px'>"
+        f"<form class=inline method=post action='/gpu/settings/toggle-pause'>"
+        f"<button class='{'ghost' if not paused else ''}'>{'▶ Возобновить обход' if paused else '⏸ Поставить на паузу'}</button></form>"
+        f"<form class=inline method=post action='/gpu/settings/run-now'>"
+        f"<button>⚡ Запустить обход сейчас</button></form>"
+        f"<form class=inline method=post action='/gpu/settings/backfill'>"
+        f"<button class=ghost>🔄 Пересчитать сохранённую базу</button></form>"
+        f"</div>"
+    )
+
+    preset_btns = "".join(
+        f"<button type=button class=ghost onclick=\"setPoll({sec})\">{escape(lbl)}</button>"
+        for lbl, sec in [("2 мин", 120), ("5 мин", 300), ("15 мин", 900),
+                         ("30 мин", 1800), ("1 ч", 3600), ("2 ч", 7200), ("6 ч", 21600)]
+    )
+    schedule_card = (
+        f"<div class=card style='margin-top:12px'>"
+        f"<div class=chart-title><b>⏱ Частота обновлений, обход и расписание</b>"
+        f"<span>изменения применяются без перезапуска</span></div>"
+        f"<form method=post action='/gpu/settings/schedule'>"
+        f"<div class='grid g3'>"
+        f"<div class=field><label>Частота обновлений, сек. (мин. 60)</label>"
+        f"<input id=poll_sec type=number name=poll_interval_seconds value='{poll_sec}' min=60 max=86400 step=1>"
+        f"<div class=presets>{preset_btns}</div></div>"
+        f"<div class=field><label>Общий потолок цены, ₸ (синхронно с /setprice)</label>"
+        f"<input type=number name=max_price_kzt value='{max_price}' min=0 max=100000000 step=500></div>"
+        f"<div class=field><label>Время ежедневной сводки в Telegram</label>"
+        f"<input type=time name=daily_summary_time value='{escape(summary_time, quote=True)}'></div>"
+        f"<div class=field><label>Страниц на ссылку (0 = все до пустой)</label>"
+        f"<input type=number name=max_pages_per_search value='{max_pages}' min=0 max=100 step=1></div>"
+        f"<div class=field><label>Пауза между страницами, сек. (мин. 0.5)</label>"
+        f"<input type=number name=page_delay_seconds value='{page_delay}' min=0.5 max=30 step=0.5></div>"
+        f"<div class=field><label>Карточек со страницы / пропусков до «снято»</label>"
+        f"<div style='display:flex;gap:8px'>"
+        f"<input type=number name=max_candidates_per_search value='{max_cand}' min=1 max=200 title='Карточек со страницы' style='width:50%'>"
+        f"<input type=number name=missing_cycles_before_gone value='{missing_lim}' min=1 max=50 title='Пропусков до снятия' style='width:50%'>"
+        f"</div></div>"
+        f"</div>"
+        f"<label style='display:inline-flex;align-items:center;gap:8px;margin:6px 0 12px'>"
+        f"<input type=checkbox name=notify_existing_on_first_run value=1{' checked' if notify_first else ''}>"
+        f"При добавлении новой ссылки сразу присылать уже опубликованные подходящие объявления</label>"
+        f"<div class=toolbar><button>💾 Сохранить расписание</button></div>"
+        f"</form>"
+        f"<form class=inline method=post action='/gpu/settings/schedule/reset'>"
+        f"<button class=ghost>↩️ Сбросить расписание к config.yaml</button></form>"
+        f"</div>"
+        f"<script>function setPoll(s){{var el=document.getElementById('poll_sec');if(el)el.value=s;}}</script>"
+    )
+
+    profile_chips = []
+    for p in profiles:
+        is_on = bool(p.get("enabled", True))
+        cls = "on" if p["id"] == pid else ""
+        mark = "✅" if is_on else "⬜"
+        profile_chips.append(
+            f"<div style='display:inline-flex;align-items:center;gap:4px;margin:0 6px 6px 0'>"
+            f"<a href='/gpu/settings?{urlencode({'profile': p['id']})}' class='{cls}'>{mark} {escape(p.get('name') or p['id'])}</a>"
+            f"<form class=inline method=post action='/gpu/settings/profile/toggle'>"
+            f"<input type=hidden name=profile_id value='{escape(p['id'], quote=True)}'>"
+            f"<button class=ghost style='padding:4px 8px;font-size:12px' title='Включить / выключить'>"
+            f"{'Выкл' if is_on else 'Вкл'}</button></form></div>"
+        )
+
+    city_opts = "".join(
+        f"<option value='{escape(code, quote=True)}'{(' selected' if code == 'alma-ata' else '')}>{escape(label)}</option>"
+        for code, label in olx_feed.CITIES.items()
+    )
+
+    new_profile_box = (
+        f"<details style='margin:8px 0 14px'><summary class='btn ghost' style='display:inline-block'>➕ Создать новый профиль поиска</summary>"
+        f"<form method=post action='/gpu/settings/profile/create' style='margin-top:10px;padding:12px;border:1px solid var(--line);border-radius:10px'>"
+        f"<div class='grid g3'>"
+        f"<div class=field><label>Название (например: Ноутбуки, Процессоры)</label>"
+        f"<input name=name required placeholder='Ноутбуки'></div>"
+        f"<div class=field><label>ID латиницей (необязательно)</label>"
+        f"<input name=id placeholder='laptops'></div>"
+        f"<div class=field><label>Потолок цены, ₸ (пусто = общий)</label>"
+        f"<input type=number name=max_price_kzt min=0 step=500 placeholder='{max_price}'></div>"
+        f"</div>"
+        f"<div class='grid g2'>"
+        f"<div class=field><label>Обязательные слова (через запятую или с новой строки)</label>"
+        f"<textarea name=required_any_keywords rows=2 placeholder='rtx, gtx'></textarea></div>"
+        f"<div class=field><label>Исключить слова из заголовка</label>"
+        f"<textarea name=excluded_any_keywords rows=2 placeholder='чехол, сумка, на запчасти'></textarea></div>"
+        f"</div>"
+        f"<div class=field><label>Ссылки OLX (необязательно, по одной в строке)</label>"
+        f"<textarea name=search_urls rows=2 placeholder='https://www.olx.kz/...'></textarea></div>"
+        f"<button>Создать профиль</button></form></details>"
+    )
+
+    p_urls = "\n".join(merged_profile.get("search_urls") or [])
+    p_price = active_profile.get("max_price_kzt", "")
+    p_enabled = bool(active_profile.get("enabled", True))
+    p_gpu_series = bool(merged_profile.get("gpu_series_filter", pid == "gpu"))
+    p_models = _format_models_field(merged_profile.get("models") or [])
+    models_count = len(merged_profile.get("models") or [])
+
+    kw_inputs = []
+    for key, label, hint in PERSONAL_KEYWORD_FIELDS:
+        val = "\n".join(str(w) for w in (merged_profile.get(key) or []))
+        kw_inputs.append(
+            f"<div class=field><label>{escape(label)}</label>"
+            f"<textarea name='{key}' rows=4>{escape(val)}</textarea>"
+            f"<div class='muted small'>{escape(hint)}</div></div>"
+        )
+
+    is_custom_only = pid in custom_ids and pid not in base_ids
+    url_builder = (
+        f"<div style='margin:10px 0 14px;padding:12px;border:1px dashed var(--line);border-radius:10px;background:var(--surface-2)'>"
+        f"<div class='small' style='font-weight:600;margin-bottom:6px'>🔗 Конструктор ссылки OLX (добавит в профиль «{escape(active_profile.get('name') or pid)}»)</div>"
+        f"<form class=inline method=post action='/gpu/settings/profile/add-url'>"
+        f"<input type=hidden name=profile_id value='{escape(pid, quote=True)}'>"
+        f"<input name=query placeholder='Запрос (напр. rtx 3060 или iphone 15)' style='width:240px'>"
+        f"<select name=city>{city_opts}</select>"
+        f"<input type=number name=price_from placeholder='от ₸' style='width:95px'>"
+        f"<input type=number name=price_to placeholder='до ₸' style='width:95px'>"
+        f"<button class=ghost>➕ Собрать и добавить ссылку</button></form></div>"
+    )
+
+    profile_card = (
+        f"<div class=card style='margin-top:12px'>"
+        f"<div class=chart-title><b>🎯 Что ищем — профили и фильтры</b>"
+        f"<span>выбрано: <code>{escape(pid)}</code></span></div>"
+        f"<div class=toolbar><div class='chips' style='display:flex;flex-wrap:wrap'>{''.join(profile_chips)}</div></div>"
+        f"{new_profile_box}"
+        f"{url_builder}"
+        f"<form method=post action='/gpu/settings/profile/save'>"
+        f"<input type=hidden name=profile_id value='{escape(pid, quote=True)}'>"
+        f"<div class='grid g3'>"
+        f"<div class=field><label>Название профиля</label>"
+        f"<input name=name value='{escape(str(active_profile.get('name') or pid), quote=True)}' required></div>"
+        f"<div class=field><label>Потолок цены для профиля, ₸ (пусто = общий {money(max_price)})</label>"
+        f"<input type=number name=max_price_kzt value='{escape(str(p_price), quote=True)}' min=0 max=100000000 step=500 placeholder='общий ({max_price})'></div>"
+        f"<div class=field style='justify-content:flex-end'>"
+        f"<label style='display:flex;align-items:center;gap:8px'><input type=checkbox name=enabled value=1{' checked' if p_enabled else ''}>Профиль включён в обход</label>"
+        f"<label style='display:flex;align-items:center;gap:8px;margin-top:4px'><input type=checkbox name=gpu_series_filter value=1{' checked' if p_gpu_series else ''}>Правило серий GPU (NVIDIA/AMD/Intel)</label>"
+        f"</div></div>"
+        f"<div class=field><label>Ссылки выдачи OLX (по одной в строке)</label>"
+        f"<textarea name=search_urls rows=3 placeholder='https://www.olx.kz/...'>{escape(p_urls)}</textarea>"
+        f"<div class='muted small'>Для новых ссылок первый прогон соберёт базу без спама (если не включена галочка выше).</div></div>"
+        f"<div class='grid g2'>{''.join(kw_inputs)}</div>"
+        f"<details style='margin:8px 0 14px'><summary style='cursor:pointer;font-weight:600'>💰 Ценовые ориентиры моделей ({models_count} шт. — для подписей 🔥 Выгодно / ✅ Норма)</summary>"
+        f"<div class=field style='margin-top:8px'>"
+        f"<textarea name=models rows=8 placeholder='RTX 3060 | 104000 | 130000'>{escape(p_models)}</textarea>"
+        f"<div class='muted small'>Формат строки: <code>Название | выгодно до | нормально до</code></div></div></details>"
+        f"<div class=toolbar><button>💾 Сохранить профиль «{escape(active_profile.get('name') or pid)}»</button></div>"
+        f"</form>"
+        f"<div class=toolbar>"
+        f"<form class=inline method=post action='/gpu/settings/profile/reset'>"
+        f"<input type=hidden name=profile_id value='{escape(pid, quote=True)}'>"
+        f"<button class=ghost>↩️ Сбросить профиль к config.yaml</button></form>"
+        + (f"<form class=inline method=post action='/gpu/settings/profile/delete'>"
+           f"<input type=hidden name=profile_id value='{escape(pid, quote=True)}'>"
+           f"<button class=danger>🗑 Удалить профиль</button></form>" if is_custom_only else "")
+        + f"</div></div>"
+    )
+
+    sv = sandbox_values or {}
+    sb_title = str(sv.get("title", ""))
+    sb_price = str(sv.get("price", ""))
+    sb_desc = str(sv.get("description", ""))
+    sb_opts = "".join(
+        f"<option value='{escape(p['id'], quote=True)}'{' selected' if p['id'] == pid else ''}>{escape(p.get('name') or p['id'])}</option>"
+        for p in profiles
+    )
+    sandbox_box = f"<div style='margin-top:12px'>{sandbox_result}</div>" if sandbox_result else ""
+    sandbox_card = (
+        f"<div class=card style='margin-top:12px'>"
+        f"<div class=chart-title><b>🧪 Песочница: проверка фильтра на объявлении</b>"
+        f"<span>проверяет текущие сохранённые правила без запросов к OLX</span></div>"
+        f"<form method=post action='/gpu/settings/test'>"
+        f"<div class='grid g3'>"
+        f"<div class=field><label>Профиль</label><select name=profile_id>{sb_opts}</select></div>"
+        f"<div class=field><label>Заголовок объявления</label><input name=title value='{escape(sb_title, quote=True)}' placeholder='Видеокарта Palit GTX 1660 Ti 6GB'></div>"
+        f"<div class=field><label>Цена, ₸</label><input type=number name=price value='{escape(sb_price, quote=True)}' placeholder='45000'></div>"
+        f"</div>"
+        f"<div class=field><label>Описание</label><textarea name=description rows=2 placeholder='Не майнилась, пломбы на месте...'>{escape(sb_desc)}</textarea></div>"
+        f"<button class=ghost>🧪 Проверить</button></form>"
+        f"{sandbox_box}"
+        f"</div>"
+    )
+
+    return layout(
+        "Настройки личного поиска",
+        "/gpu/settings",
+        tiles + actions_bar + schedule_card + profile_card + sandbox_card,
+        "Управление частотой обхода, ценами, ссылками и фильтрами отбора без правки config.yaml и перезапуска.",
+    )
+
+
+@app.get("/gpu/settings")
+def gpu_settings():
+    return _render_personal_settings(request.args.get("profile", ""))
+
+
+@app.post("/gpu/settings/toggle-pause")
+def gpu_settings_toggle_pause():
+    storage = _personal_storage()
+    try:
+        paused = storage.setting("watcher_paused", "0") != "1"
+        storage.set_setting("watcher_paused", "1" if paused else "0")
+    finally:
+        storage.close()
+    return back("/gpu/settings", "Мониторинг поставлен на паузу" if paused else "Мониторинг возобновлён")
+
+
+@app.post("/gpu/settings/run-now")
+def gpu_settings_run_now():
+    storage = _personal_storage()
+    try:
+        storage.set_setting("watcher_paused", "0")
+        storage.set_setting("personal_run_now", "1")
+    finally:
+        storage.close()
+    return back("/gpu/settings", "Запрос на внеочередной обход отправлен (начнётся в течение ~5 сек.)")
+
+
+@app.post("/gpu/settings/backfill")
+def gpu_settings_backfill():
+    import olx_watcher
+    storage = _personal_storage()
+    try:
+        stats = olx_watcher.recompute_ads(storage, _personal_base_config())
+    finally:
+        storage.close()
+    return back(
+        "/gpu/settings",
+        f"База пересчитана: {stats['total']} объявлений, обновлено причин {stats['updated']}, проходят фильтр {stats['passed']}",
+    )
+
+
+@app.post("/gpu/settings/schedule")
+def gpu_settings_schedule():
+    import re
+    storage = _personal_storage()
+    try:
+        cur = _load_meta_json(storage, "personal_settings", dict)
+        try:
+            poll = max(60, min(86400, int((request.form.get("poll_interval_seconds") or "").strip())))
+            max_price = max(0, int((request.form.get("max_price_kzt") or "").strip()))
+            max_pages = max(0, min(100, int((request.form.get("max_pages_per_search") or "").strip())))
+            page_delay = max(0.5, min(30.0, float((request.form.get("page_delay_seconds") or "").strip())))
+            max_cand = max(1, min(200, int((request.form.get("max_candidates_per_search") or "").strip())))
+            missing_lim = max(1, min(50, int((request.form.get("missing_cycles_before_gone") or "").strip())))
+        except ValueError:
+            abort(400)
+        summary_time = (request.form.get("daily_summary_time") or "21:00").strip()
+        if not re.fullmatch(r"(?:[01]\d|2[0-3]):[0-5]\d", summary_time):
+            abort(400)
+        cur.update({
+            "poll_interval_seconds": poll,
+            "max_price_kzt": max_price,
+            "max_pages_per_search": max_pages,
+            "page_delay_seconds": page_delay,
+            "max_candidates_per_search": max_cand,
+            "missing_cycles_before_gone": missing_lim,
+            "daily_summary_time": summary_time,
+            "notify_existing_on_first_run": request.form.get("notify_existing_on_first_run") == "1",
+        })
+        _save_meta_json(storage, "personal_settings", cur)
+        # Сбрасываем старый /setprice-оверрайд, чтобы заданный в панели потолок вступил в силу.
+        storage.set_setting("override_max_price", "")
+    finally:
+        storage.close()
+    return back("/gpu/settings", "Расписание и общие настройки сохранены")
+
+
+@app.post("/gpu/settings/schedule/reset")
+def gpu_settings_schedule_reset():
+    storage = _personal_storage()
+    try:
+        cur = _load_meta_json(storage, "personal_settings", dict)
+        for key in ("poll_interval_seconds", "max_price_kzt", "max_pages_per_search",
+                    "page_delay_seconds", "max_candidates_per_search",
+                    "missing_cycles_before_gone", "daily_summary_time",
+                    "notify_existing_on_first_run"):
+            cur.pop(key, None)
+        _save_meta_json(storage, "personal_settings", cur)
+        storage.set_setting("override_max_price", "")
+    finally:
+        storage.close()
+    return back("/gpu/settings", "Настройки расписания сброшены к config.yaml")
+
+
+@app.post("/gpu/settings/profile/toggle")
+def gpu_settings_profile_toggle():
+    import olx_watcher
+    pid = (request.form.get("profile_id") or "").strip()
+    if not pid:
+        abort(400)
+    base_cfg = _personal_base_config()
+    storage = _personal_storage()
+    try:
+        profiles = {p["id"]: p for p in olx_watcher.effective_config(base_cfg, storage).get("profiles", [])}
+        if pid not in profiles:
+            abort(404)
+        new_state = not bool(profiles[pid].get("enabled", True))
+        storage.set_setting(f"profile_enabled:{pid}", "1" if new_state else "0")
+    finally:
+        storage.close()
+    return back(f"/gpu/settings?{urlencode({'profile': pid})}",
+                f"Профиль «{profiles[pid].get('name') or pid}» {'включён' if new_state else 'выключен'}")
+
+
+@app.post("/gpu/settings/profile/create")
+def gpu_settings_profile_create():
+    import re
+    import olx_watcher
+    name = (request.form.get("name") or "").strip()
+    if not name:
+        abort(400)
+    raw_id = (request.form.get("id") or "").strip().lower()
+    pid = re.sub(r"[^a-z0-9_-]+", "-", raw_id).strip("-_")[:32] if raw_id else _slugify_profile(name)
+    if not pid:
+        abort(400)
+    base_cfg = _personal_base_config()
+    storage = _personal_storage()
+    try:
+        existing_ids = {p["id"] for p in olx_watcher.effective_config(base_cfg, storage).get("profiles", [])}
+        if pid in existing_ids:
+            pid = f"{pid[:26]}-{int(time.time()) % 10000}"
+        profile: dict = {
+            "id": pid,
+            "name": name,
+            "enabled": True,
+            "gpu_series_filter": False,
+            "search_urls": _parse_urls_field(request.form.get("search_urls", "")),
+            "required_any_keywords": _parse_words_field(request.form.get("required_any_keywords", "")),
+            "excluded_any_keywords": _parse_words_field(request.form.get("excluded_any_keywords", "")),
+            "hard_excluded_keywords": [],
+            "foreign_vendor_keywords": [],
+            "model_number_keywords": [],
+            "outdated_keywords": [],
+            "mining_keywords": [],
+            "risk_keywords": [],
+            "models": [],
+        }
+        raw_price = (request.form.get("max_price_kzt") or "").strip()
+        if raw_price:
+            try:
+                profile["max_price_kzt"] = max(0, int(raw_price))
+            except ValueError:
+                abort(400)
+        custom = _load_meta_json(storage, "personal_profiles", list)
+        custom.append(profile)
+        _save_meta_json(storage, "personal_profiles", custom)
+        storage.set_setting(f"profile_enabled:{pid}", "1")
+    finally:
+        storage.close()
+    return back(f"/gpu/settings?{urlencode({'profile': pid})}", f"Профиль «{name}» создан")
+
+
+@app.post("/gpu/settings/profile/add-url")
+def gpu_settings_profile_add_url():
+    import olx_feed
+    import olx_watcher
+    pid = (request.form.get("profile_id") or "").strip()
+    query = (request.form.get("query") or "").strip()
+    city = (request.form.get("city") or "list").strip()
+    if not pid or not query:
+        abort(400)
+    if query.startswith(("http://", "https://")):
+        url = query
+    else:
+        def _opt_int(val: str) -> int | None:
+            val = val.strip()
+            if not val:
+                return None
+            try:
+                return max(0, int(val))
+            except ValueError:
+                abort(400)
+        p_from = _opt_int(request.form.get("price_from", ""))
+        p_to = _opt_int(request.form.get("price_to", ""))
+        url = olx_feed.build_search_url(query, city if city in olx_feed.CITIES else "list", p_from, p_to)
+        if not url:
+            abort(400)
+
+    base_cfg = _personal_base_config()
+    storage = _personal_storage()
+    try:
+        eff = olx_watcher.effective_config(base_cfg, storage)
+        profiles = {p["id"]: p for p in eff.get("profiles", [])}
+        if pid not in profiles:
+            abort(404)
+        merged = olx_watcher.merge_profile(eff, profiles[pid])
+        urls = list(merged.get("search_urls") or [])
+        if url not in urls:
+            urls.append(url)
+        custom = [p for p in _load_meta_json(storage, "personal_profiles", list) if isinstance(p, dict)]
+        entry = next((p for p in custom if p.get("id") == pid), None)
+        if entry is None:
+            entry = {"id": pid}
+            custom.append(entry)
+        entry["search_urls"] = urls
+        _save_meta_json(storage, "personal_profiles", custom)
+    finally:
+        storage.close()
+    return back(f"/gpu/settings?{urlencode({'profile': pid})}", "Ссылка добавлена в профиль")
+
+
+@app.post("/gpu/settings/profile/save")
+def gpu_settings_profile_save():
+    import olx_watcher
+    pid = (request.form.get("profile_id") or "").strip()
+    name = (request.form.get("name") or "").strip()
+    if not pid or not name:
+        abort(400)
+    base_cfg = _personal_base_config()
+    storage = _personal_storage()
+    try:
+        eff = olx_watcher.effective_config(base_cfg, storage)
+        if pid not in {p["id"] for p in eff.get("profiles", [])}:
+            abort(404)
+        enabled = request.form.get("enabled") == "1"
+        profile_data: dict = {
+            "id": pid,
+            "name": name,
+            "enabled": enabled,
+            "gpu_series_filter": request.form.get("gpu_series_filter") == "1",
+            "search_urls": _parse_urls_field(request.form.get("search_urls", "")),
+            "models": _parse_models_field(request.form.get("models", "")),
+        }
+        for key, _lbl, _hint in PERSONAL_KEYWORD_FIELDS:
+            profile_data[key] = _parse_words_field(request.form.get(key, ""))
+        raw_price = (request.form.get("max_price_kzt") or "").strip()
+        if raw_price:
+            try:
+                profile_data["max_price_kzt"] = max(0, int(raw_price))
+            except ValueError:
+                abort(400)
+
+        custom = [p for p in _load_meta_json(storage, "personal_profiles", list)
+                  if isinstance(p, dict) and p.get("id") != pid]
+        custom.append(profile_data)
+        _save_meta_json(storage, "personal_profiles", custom)
+        storage.set_setting(f"profile_enabled:{pid}", "1" if enabled else "0")
+    finally:
+        storage.close()
+    return back(f"/gpu/settings?{urlencode({'profile': pid})}", f"Профиль «{name}» сохранён")
+
+
+@app.post("/gpu/settings/profile/reset")
+def gpu_settings_profile_reset():
+    pid = (request.form.get("profile_id") or "").strip()
+    if not pid:
+        abort(400)
+    storage = _personal_storage()
+    try:
+        custom = [p for p in _load_meta_json(storage, "personal_profiles", list)
+                  if isinstance(p, dict) and p.get("id") != pid]
+        _save_meta_json(storage, "personal_profiles", custom)
+        storage.connection.execute("DELETE FROM meta WHERE key=?", (f"profile_enabled:{pid}",))
+        storage.connection.commit()
+    finally:
+        storage.close()
+    return back(f"/gpu/settings?{urlencode({'profile': pid})}", "Настройки профиля сброшены к config.yaml")
+
+
+@app.post("/gpu/settings/profile/delete")
+def gpu_settings_profile_delete():
+    pid = (request.form.get("profile_id") or "").strip()
+    if not pid:
+        abort(400)
+    base_ids = {p.get("id") for p in (_personal_base_config().get("profiles") or []) if isinstance(p, dict)}
+    if pid in base_ids:
+        abort(400)
+    storage = _personal_storage()
+    try:
+        custom = [p for p in _load_meta_json(storage, "personal_profiles", list)
+                  if isinstance(p, dict) and p.get("id") != pid]
+        _save_meta_json(storage, "personal_profiles", custom)
+        storage.connection.execute("DELETE FROM meta WHERE key=?", (f"profile_enabled:{pid}",))
+        storage.connection.commit()
+    finally:
+        storage.close()
+    return back("/gpu/settings", f"Профиль «{pid}» удалён")
+
+
+@app.post("/gpu/settings/test")
+def gpu_settings_test():
+    import olx_watcher
+    pid = (request.form.get("profile_id") or "gpu").strip()
+    title = (request.form.get("title") or "").strip()
+    desc = (request.form.get("description") or "").strip()
+    raw_price = (request.form.get("price") or "").strip()
+    price_val: int | None = None
+    if raw_price:
+        try:
+            price_val = int(raw_price.replace(" ", ""))
+        except ValueError:
+            price_val = None
+
+    base_cfg = _personal_base_config()
+    storage = _personal_storage()
+    try:
+        eff = olx_watcher.effective_config(base_cfg, storage)
+    finally:
+        storage.close()
+    profiles = {p["id"]: p for p in eff.get("profiles", [])}
+    p_cfg = olx_watcher.merge_profile(eff, profiles.get(pid, {"id": pid}))
+    listing = olx_watcher.assess(
+        olx_watcher.Listing("TEST", "https://olx.kz/test", title, price_val, desc, profile_id=pid),
+        p_cfg,
+    )
+    reason = olx_watcher.evaluate(listing, p_cfg)
+    mining = olx_watcher.is_mining_card(listing, p_cfg)
+    p_lbl = olx_watcher.price_label(listing, p_cfg)
+
+    status_pill_html = (
+        f"<span class='pill bad'>❌ Отсеется: {escape(reason)}</span>" if reason
+        else "<span class='pill good'>✅ Пройдёт фильтр и уйдёт в Telegram</span>"
+    )
+    details = []
+    if listing.model:
+        details.append(f"Модель: <b>{escape(listing.model)}</b>")
+    if p_lbl:
+        details.append(escape(p_lbl))
+    if mining:
+        details.append("⛏ Майнинговая карта")
+    if listing.risk_flags:
+        details.append(f"⚠️ Риски: {escape(listing.risk_flags)}")
+    details_html = f"<div class=small style='margin-top:6px'>{' · '.join(details)}</div>" if details else ""
+    result_html = (
+        f"<div style='padding:10px 12px;border:1px solid var(--line);border-radius:10px;background:var(--surface-2)'>"
+        f"{status_pill_html}{details_html}</div>"
+    )
+    return _render_personal_settings(pid, result_html, {"title": title, "price": raw_price, "description": desc})
 
 
 # Старые адреса личного режима — на новые, чтобы закладки не ломались.

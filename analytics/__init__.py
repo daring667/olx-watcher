@@ -15,5 +15,6 @@ __all__ = [
     "model",
     "inventory",
     "multilots",
+    "quality",
     "collector",
 ]
