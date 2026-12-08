@@ -245,3 +245,15 @@ journalctl -u olx-analytics -n 50 --no-pager
 - **Включение веба наружу**: задать `ANALYTICS_BOT_USERNAME` (или
   `TELEGRAM_BOT_USERNAME`) в `.env`, привязать домен в BotFather и выставить
   `analytics-web` через Tailscale Funnel отдельным путём.
+
+## Калибровка и теневая модель (этап 6)
+
+Код: `analytics/calibrate.py`, `analytics/model.py`.
+
+- **Калибровка**: `python -m analytics.calibrate` печатает sweep точности
+  accepted по порогам; `--apply` сохраняет порог в `meta` (сборщик читает
+  оттуда поверх конфига), но только при достаточном объёме меток (≥30).
+- **Теневая модель**: мультиномиальный Naive Bayes по токенам
+  (title+description → категория/отказ), обучается на `labels`:
+  `python -m analytics.model --train`. Предсказания пишутся в `model_*`
+  и **не меняют** решение правил, пока владелец не включит отдельно.

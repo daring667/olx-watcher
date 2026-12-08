@@ -199,6 +199,15 @@ class Store:
         )
         self.connection.commit()
 
+    def update_shadow(self, ad_id: str, group: str, confidence: float, now: float | None = None) -> None:
+        """Теневое предсказание модели: решение правил не меняет."""
+        stamp = time.time() if now is None else now
+        self.connection.execute(
+            "UPDATE ads SET model_group = ?, model_confidence = ?, model_at = ? WHERE ad_id = ?",
+            (group, confidence, stamp, ad_id),
+        )
+        self.connection.commit()
+
     def enqueue_review(
         self,
         ad_id: str,

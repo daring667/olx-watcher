@@ -18,6 +18,7 @@ from curl_cffi import requests as impersonated
 from olx_watcher import olx_session, page_url
 
 from . import aggregate, budget, classify, config, pageviews
+from . import model as shadow_model
 from .db import get_meta, set_meta
 from .listing import extract_refs
 from .store import Store, subcategory
@@ -26,6 +27,22 @@ log = logging.getLogger("analytics.collector")
 
 API_OFFER = "https://www.olx.kz/api/v1/offers/{ad_id}/"
 GONE = object()
+
+_SHADOW_CACHE: dict = {"mtime": None, "artifact": None}
+
+
+def _shadow_prediction(text: str) -> tuple[str, float] | None:
+    try:
+        mtime = shadow_model.MODEL_PATH.stat().st_mtime
+    except OSError:
+        return None
+    if _SHADOW_CACHE["mtime"] != mtime:
+        _SHADOW_CACHE["artifact"] = shadow_model.load()
+        _SHADOW_CACHE["mtime"] = mtime
+    artifact = _SHADOW_CACHE["artifact"]
+    if artifact is None:
+        return None
+    return shadow_model.predict(artifact, text)
 
 
 def _fetch_offer(
@@ -112,11 +129,16 @@ def process_ad_record(
         ad.get("title"),
         ad.get("description"),
         subcategory(ad),
-        accept=cfg.classifier.accept,
-        reject=cfg.classifier.reject,
-        threshold_version=cfg.classifier.threshold_version,
+        accept=float(get_meta(store.connection, "threshold_accept", str(cfg.classifier.accept))),
+        reject=float(get_meta(store.connection, "threshold_reject", str(cfg.classifier.reject))),
+        threshold_version=get_meta(store.connection, "threshold_version", cfg.classifier.threshold_version),
     )
     store.apply_classification(ad_id, clf, now=now)
+
+    # Теневая модель: только служебные колонки, решение правил не трогаем.
+    shadow = _shadow_prediction(f"{ad.get('title') or ''} {ad.get('description') or ''}")
+    if shadow is not None:
+        store.update_shadow(ad_id, shadow[0], shadow[1], now=now)
     aggregate.link_life(store, ad_id, cfg.lifecycle)
     aggregate.update_status_lifecycle(store, ad_id, cfg.lifecycle, now=now)
 
@@ -256,15 +278,18 @@ def reclassify_all(store: Store, cfg: config.AnalyticsConfig) -> dict[str, int]:
         """
     ).fetchall()
     counts = {"total": len(rows), "accepted": 0, "disputed": 0, "rejected": 0}
+    accept = float(get_meta(store.connection, "threshold_accept", str(cfg.classifier.accept)))
+    reject = float(get_meta(store.connection, "threshold_reject", str(cfg.classifier.reject)))
+    tver = get_meta(store.connection, "threshold_version", cfg.classifier.threshold_version)
     for row in rows:
         ad_id = row["ad_id"]
         clf = classify.classify(
             row["title"],
             row["description"],
             row["subcategory"],
-            accept=cfg.classifier.accept,
-            reject=cfg.classifier.reject,
-            threshold_version=cfg.classifier.threshold_version,
+            accept=accept,
+            reject=reject,
+            threshold_version=tver,
         )
         store.apply_classification(ad_id, clf)
         aggregate.link_life(store, ad_id, cfg.lifecycle)

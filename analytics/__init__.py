@@ -10,5 +10,8 @@ __all__ = [
     "classify",
     "aggregate",
     "review",
+    "entitlements",
+    "calibrate",
+    "model",
     "collector",
 ]
