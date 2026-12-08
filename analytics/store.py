@@ -35,7 +35,11 @@ def price_fields(ad: dict) -> tuple[int | None, str | None, str]:
         return amount, currency, "free"
     if currency and currency != "KZT":
         return amount, currency, "foreign"
-    if value.get("budget") or value.get("arranged"):
+    if value.get("budget"):
+        return amount, currency, "budget"
+    # «Торг возможен» — это всё ещё конкретная цена, она годится для медиан.
+    # «Договорная» (budget) — нет: там числа нет вовсе.
+    if value.get("arranged") or value.get("negotiable"):
         return amount, currency, "negotiable"
     return amount, currency, "fixed"
 

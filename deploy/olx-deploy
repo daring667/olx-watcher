@@ -33,7 +33,9 @@ PROJECT_DIR=/home/bots/olx
 RUN_USER=bots
 REPO_URL=https://github.com/daring667/olx-watcher
 BRANCH=main
-UNITS=(olx-watcher olx-dashboard olx-miniapp olx-mail)
+# Новый unit может быть ещё не установлен — деплой перезапускает только
+# существующие, чтобы первый запуск аналитики не ломал обновление.
+UNITS=(olx-watcher olx-dashboard olx-miniapp olx-mail olx-analytics)
 HEALTH_URL=http://127.0.0.1:5051/health
 DASHBOARD_URL=http://127.0.0.1:5050/
 LOCK_FILE=/run/olx-deploy.lock
@@ -95,21 +97,33 @@ fi
 PREV="$(as_bots git -C "$PROJECT_DIR" rev-parse HEAD)" || die "не удалось прочитать HEAD"
 log "Текущий commit: $PREV"
 
+present_units() {
+    local unit
+    for unit in "${UNITS[@]}"; do
+        systemctl cat "$unit" >/dev/null 2>&1 && printf '%s\n' "$unit"
+    done
+}
+
 rollback() {
     log "Откат на $PREV"
     as_bots git -C "$PROJECT_DIR" reset --hard "$PREV" || log "git reset не удался"
-    systemctl restart "${UNITS[@]}" || log "перезапуск после отката не удался"
+    mapfile -t units < <(present_units)
+    if [ "${#units[@]}" -gt 0 ]; then
+        systemctl restart "${units[@]}" || log "перезапуск после отката не удался"
+    fi
     sleep 3
-    for unit in "${UNITS[@]}"; do
+    for unit in "${units[@]}"; do
         systemctl is-active --quiet "$unit" || log "после отката $unit не active"
     done
 }
 
 restart_units() {
-    log "Перезапуск: ${UNITS[*]}"
-    systemctl restart "${UNITS[@]}"
+    mapfile -t units < <(present_units)
+    [ "${#units[@]}" -gt 0 ] || die "не найден ни один из ожидаемых unit-файлов"
+    log "Перезапуск: ${units[*]}"
+    systemctl restart "${units[@]}"
     sleep 3
-    for unit in "${UNITS[@]}"; do
+    for unit in "${units[@]}"; do
         systemctl is-active --quiet "$unit" || die "сервис $unit не active"
     done
 }

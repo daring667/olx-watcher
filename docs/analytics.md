@@ -143,3 +143,21 @@ FROM ads ORDER BY first_seen DESC LIMIT 20;
 - `ad_snapshots` — цена/статус: новая карточка и каждое изменение;
 - `view_snapshots` — просмотры и прирост;
 - `request_log`, `rate_budget` — расход и общий лимитер.
+
+## Service
+
+Шаблон: `deploy/systemd/olx-analytics.service`. Устанавливается один раз
+вручную root-ом: заменить `{{PROJECT_DIR}}` на `/home/bots/olx`, `{{RUN_USER}}`
+на `bots`, проверить содержимое и только потом положить в
+`/etc/systemd/system/`. Регулярный `olx-deploy` unit-файлы не устанавливает.
+
+```bash
+sudo systemctl daemon-reload
+sudo systemctl enable --now olx-analytics
+systemctl status olx-analytics
+journalctl -u olx-analytics -n 50 --no-pager
+```
+
+`olx-backup` теперь копирует и `analytics.sqlite3` отдельным префиксом
+`analytics-*`. `olx-monitor` проверяет свежесть сбора, просмотров и
+количество ответов 403/429 за час.

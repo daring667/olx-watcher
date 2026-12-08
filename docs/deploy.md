@@ -65,7 +65,8 @@ sudo /usr/local/sbin/olx-deploy
 2. снимет согласованный бэкап SQLite (локально, без Telegram и rclone);
 3. сделает `git fetch` и fast-forward на `origin/main`;
 4. прогонит тесты под `bots`;
-5. перезапустит `olx-watcher`, `olx-dashboard`, `olx-miniapp`, `olx-mail`;
+5. перезапустит существующие unit-файлы из списка `olx-watcher`,
+   `olx-dashboard`, `olx-miniapp`, `olx-mail`, `olx-analytics`;
 6. проверит `/health` мини-аппа и главную панели;
 7. при ошибке вернёт предыдущий commit и перезапустит сервисы.
 

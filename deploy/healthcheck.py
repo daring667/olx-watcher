@@ -86,6 +86,60 @@ def set_meta(connection: sqlite3.Connection, key: str, value: str) -> None:
     connection.commit()
 
 
+def analytics_problems(cfg=None) -> list[str]:
+    """Свежесть аналитики и грубые ошибки OLX. Выключенный контур не проверяем."""
+    from analytics import config as analytics_config
+
+    cfg = cfg or analytics_config.load()
+    if not cfg.enabled:
+        return []
+    if not cfg.db_path.exists():
+        return ["аналитика: база ещё не создана"]
+
+    try:
+        connection = sqlite3.connect(f"file:{cfg.db_path}?mode=ro", uri=True, timeout=5)
+        connection.row_factory = sqlite3.Row
+    except sqlite3.Error as error:
+        return [f"аналитика: база недоступна ({error})"]
+
+    problems: list[str] = []
+    try:
+        tables = {row[0] for row in connection.execute(
+            "SELECT name FROM sqlite_master WHERE type='table'")}
+        if "ads" not in tables:
+            return ["аналитика: схема не создана"]
+
+        now = time.time()
+        last = connection.execute("SELECT MAX(last_seen) FROM ads").fetchone()[0]
+        if last is None:
+            problems.append("аналитика: нет ни одного объявления")
+        else:
+            minutes = int((now - float(last)) // 60)
+            allowed = max(30, cfg.collector.new_every_seconds // 60 * 3)
+            if minutes > allowed:
+                problems.append(f"аналитика: сбор не обновлялся {minutes} мин.")
+
+        if cfg.pageviews.enabled and "view_snapshots" in tables:
+            last_view = connection.execute("SELECT MAX(ts) FROM view_snapshots").fetchone()[0]
+            if last_view is not None:
+                hours = (now - float(last_view)) / 3600
+                allowed_hours = cfg.pageviews.every_hours * 2 + 1
+                if hours > allowed_hours:
+                    problems.append(f"аналитика: просмотры не снимались {hours:.0f} ч.")
+
+        if "request_log" in tables:
+            failures = connection.execute(
+                "SELECT COUNT(*) FROM request_log "
+                "WHERE ok = 0 AND ts > ? AND status IN (403, 429)",
+                (now - 3600,),
+            ).fetchone()[0]
+            if failures >= 5:
+                problems.append(f"аналитика: {failures} ответов 403/429 за час")
+    finally:
+        connection.close()
+    return problems
+
+
 def main() -> int:
     load_dotenv(ROOT / ".env")
     token = os.environ.get("TELEGRAM_BOT_TOKEN", "")
@@ -95,6 +149,7 @@ def main() -> int:
     problems = unit_problems() + app_problems()
     if load_config().get("feed", {}).get("enabled"):
         problems += feed_problems(connection, owners)
+    problems += analytics_problems()
     failing = meta(connection, "monitor_failing") == "1"
     now = int(time.time())
     text = ""

@@ -1,0 +1,24 @@
+[Unit]
+Description=OLX Analytics collector (raw history)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User={{RUN_USER}}
+WorkingDirectory={{PROJECT_DIR}}
+# База аналитики и сырые карточки не должны быть доступны другим пользователям.
+UMask=0077
+ExecStart={{PROJECT_DIR}}/venv/bin/python -m analytics.collector --loop
+Restart=on-failure
+RestartSec=30
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=olx-analytics
+
+# Сборщик держит в памяти только текущую страницу, но HTML выдачи бывает 3 МБ.
+MemoryHigh=256M
+MemoryMax=384M
+
+[Install]
+WantedBy=multi-user.target

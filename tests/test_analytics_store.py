@@ -47,7 +47,7 @@ def with_price(value, **fields):
 def test_price_fields():
     assert store.price_fields(with_price(150000)) == (150000, "KZT", "fixed")
     assert store.price_fields(with_price(150000, arranged=True)) == (150000, "KZT", "negotiable")
-    assert store.price_fields(with_price(150000, budget=True)) == (150000, "KZT", "negotiable")
+    assert store.price_fields(with_price(150000, budget=True)) == (150000, "KZT", "budget")
     assert store.price_fields(with_price(0)) == (0, "KZT", "free")
     assert store.price_fields(with_price(150000, currency="USD")) == (150000, "USD", "foreign")
     assert store.price_fields(with_price(None)) == (None, "KZT", "unknown")
