@@ -99,3 +99,47 @@ FROM request_log
 WHERE ts > strftime('%s','now') - 86400
 GROUP BY kind;
 ```
+
+## Сборщик истории (этап 2)
+
+Код: `analytics/collector.py`, `analytics/store.py`, `analytics/listing.py`.
+
+Что уже собирается по видеокартам:
+
+- числовой `ad_id` из карточки выдачи (в ссылке только токен `IDrk6OB`,
+  API по нему отвечает 404);
+- карточка `/api/v1/offers/{id}/`: цена из `params[key=price]`, валюта,
+  договорная/рассрочка, подкатегория, город/регион, продавец, `valid_to_time`,
+  полный `raw_json`;
+- снимок цены и статуса при появлении и изменении;
+- просмотры отдельной историей `view_snapshots` с приростом `views_delta`.
+
+Поток новинок останавливается после `collector.known_streak` известных
+объявлений подряд (по умолчанию 25). Это обычно 1–3 страницы вместо 25.
+`collector.max_details_per_run` ограничивает число карточек за проход.
+
+Запуск:
+
+```bash
+.venv/bin/python -m analytics.collector --once
+.venv/bin/python -m analytics.collector --views
+.venv/bin/python -m analytics.collector --loop
+```
+
+Проверка:
+
+```sql
+SELECT COUNT(*) FROM ads;
+SELECT COUNT(*) FROM ad_snapshots;
+SELECT COUNT(*) FROM view_snapshots;
+
+SELECT ad_id, title, price, price_kind, city, valid_to
+FROM ads ORDER BY first_seen DESC LIMIT 20;
+```
+
+Таблицы:
+
+- `ads` — текущее состояние и сырой JSON;
+- `ad_snapshots` — цена/статус: новая карточка и каждое изменение;
+- `view_snapshots` — просмотры и прирост;
+- `request_log`, `rate_budget` — расход и общий лимитер.

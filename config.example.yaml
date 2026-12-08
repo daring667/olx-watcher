@@ -339,3 +339,17 @@ analytics:
     enabled: true
     batch_size: 100
     every_hours: 8
+  # Поток новинок: листаем, пока не встретили known_streak известных подряд.
+  collector:
+    max_pages: 3
+    known_streak: 25
+    max_details_per_run: 100
+    new_every_seconds: 600
+    views_max_per_run: 2000
+  # Категории этапа 2–3. Пока активно только GPU; остальные добавляются
+  # своими search_url без изменения кода.
+  categories:
+    - id: "gpu"
+      name: "Видеокарты"
+      enabled: true
+      search_url: "https://www.olx.kz/elektronika/kompyutery-i-komplektuyuschie/komplektuyuschie-i-aksesuary/videokarty/"

@@ -39,6 +39,58 @@ CREATE TABLE IF NOT EXISTS meta (
     key   TEXT PRIMARY KEY,
     value TEXT NOT NULL
 );
+
+-- Этап 2: сырые карточки и история. Схема намеренно широкая: всё, что
+-- понадобится классификатору и агрегатам, уже лежит в raw_json.
+CREATE TABLE IF NOT EXISTS ads (
+    ad_id           TEXT PRIMARY KEY,
+    url             TEXT,
+    title           TEXT,
+    description     TEXT,
+    subcategory     TEXT,
+    category_id     INTEGER,
+    price           INTEGER,
+    currency        TEXT,
+    price_kind      TEXT,
+    region          TEXT,
+    city            TEXT,
+    district        TEXT,
+    seller_id       TEXT,
+    seller_name     TEXT,
+    business        INTEGER,
+    created_at      TEXT,
+    last_refresh_at TEXT,
+    valid_to        TEXT,
+    status          TEXT,
+    first_seen      REAL NOT NULL,
+    last_seen       REAL NOT NULL,
+    raw_json        TEXT
+);
+
+CREATE TABLE IF NOT EXISTS ad_snapshots (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    ad_id      TEXT NOT NULL,
+    ts         REAL NOT NULL,
+    price      INTEGER,
+    currency   TEXT,
+    price_kind TEXT,
+    status     TEXT,
+    note       TEXT
+);
+
+CREATE INDEX IF NOT EXISTS ad_snapshots_ad_ts ON ad_snapshots(ad_id, ts);
+
+-- Просмотры — отдельная история: снимаются раз в 6–12 часов, а не с каждой
+-- сменой цены. Так цена и просмотры не засоряют друг друга.
+CREATE TABLE IF NOT EXISTS view_snapshots (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    ad_id      TEXT NOT NULL,
+    ts         REAL NOT NULL,
+    views      INTEGER,
+    views_delta INTEGER
+);
+
+CREATE INDEX IF NOT EXISTS view_snapshots_ad_ts ON view_snapshots(ad_id, ts);
 """
 
 
