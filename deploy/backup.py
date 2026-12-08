@@ -35,6 +35,7 @@ import requests
 ROOT = Path(__file__).resolve().parent.parent
 SOURCE = ROOT / "data" / "watcher.sqlite3"
 ANALYTICS_SOURCE = ROOT / "data" / "analytics.sqlite3"
+ARCHIVE_SOURCE = ROOT / "data" / "analytics_archive.sqlite3"
 # Не внутри data/ и не внутри репозитория: смысл копии в том, чтобы пережить
 # порчу рабочего каталога, а не лежать с ним рядом.
 DESTINATION = ROOT.parent / "backups"
@@ -174,6 +175,17 @@ def main() -> None:
         analytics_where = upload_to_drive(analytics_target)
         if analytics_where:
             print(f"Аналитика на Google Диске: {analytics_where}")
+    # Архив аналитики растёт медленно, но весит много: копия — раз в сутки.
+    if ARCHIVE_SOURCE.exists():
+        today_stamp = datetime.now().strftime("%Y%m%d")
+        if not list(DESTINATION.glob(f"analytics-archive-{today_stamp}-*.sqlite3.gz")):
+            archive_target = make_backup(ARCHIVE_SOURCE, "analytics-archive")
+            rotate("analytics-archive")
+            archive_size = archive_target.stat().st_size / 1024
+            print(f"Архив аналитики: {archive_target} ({archive_size:.0f} КБ)")
+            archive_where = upload_to_drive(archive_target)
+            if archive_where:
+                print(f"Архив аналитики на Google Диске: {archive_where}")
     if telegram_due() and send_to_owner(target, caption):
         print("Архив отправлен владельцу в Telegram")
 

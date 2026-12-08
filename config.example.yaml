@@ -360,6 +360,11 @@ analytics:
     enabled: true
     batch_size: 50
     every_hours: 8
+  # Live + Архив: закрытые объявления старше 45 дней уезжают в архивную базу.
+  archive:
+    enabled: true
+    after_days: 45
+    path: "data/analytics_archive.sqlite3"
   # Поток новинок: листаем, пока не встретили known_streak известных подряд.
   collector:
     max_pages: 3

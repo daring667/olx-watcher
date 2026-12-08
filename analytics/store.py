@@ -86,7 +86,13 @@ class Store:
         self.close()
 
     def known_ids(self) -> set[str]:
-        rows = self.connection.execute("SELECT ad_id FROM ads").fetchall()
+        rows = self.connection.execute(
+            """
+            SELECT ad_id FROM ads
+            UNION
+            SELECT ad_id FROM archived_ids
+            """
+        ).fetchall()
         return {row["ad_id"] for row in rows}
 
     def upsert_ad(self, ad: dict, now: float | None = None) -> tuple[bool, bool]:
@@ -281,6 +287,9 @@ class Store:
                 "SELECT COUNT(*) FROM review_queue WHERE status = 'open'"
             ).fetchone()[0],
             "labels": self.connection.execute("SELECT COUNT(*) FROM labels").fetchone()[0],
+            "archived": self.connection.execute(
+                "SELECT COUNT(*) FROM archived_ids"
+            ).fetchone()[0],
         }
 
 

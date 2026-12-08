@@ -11,12 +11,14 @@ from __future__ import annotations
 import argparse
 import logging
 import time
+from pathlib import Path
 
 from curl_cffi import requests as impersonated
 
 from olx_watcher import olx_session, page_url
 
 from . import aggregate, budget, classify, config, pageviews
+from .db import get_meta, set_meta
 from .listing import extract_refs
 from .store import Store, subcategory
 
@@ -290,12 +292,34 @@ def reclassify_all(store: Store, cfg: config.AnalyticsConfig) -> dict[str, int]:
     return counts
 
 
+def archive_db_path(cfg: config.AnalyticsConfig):
+    path = cfg.archive.path
+    if not path:
+        return cfg.db_path.with_name("analytics_archive.sqlite3")
+    p = Path(path)
+    return p if p.is_absolute() else config.ROOT / p
+
+
+def maybe_archive(store: Store, cfg: config.AnalyticsConfig, archive_path) -> dict[str, int]:
+    """Архивация не чаще раза в сутки (отметка в meta)."""
+    today = str(int(time.time() // 86400))
+    if get_meta(store.connection, "last_archive_day") == today:
+        return {"archived": 0, "snapshots": 0, "views": 0, "skipped": 1}
+    result = aggregate.archive_old(
+        store, archive_path, after_days=cfg.archive.after_days,
+    )
+    set_meta(store.connection, "last_archive_day", today)
+    store.connection.commit()
+    return result
+
+
 def run_once(cfg: config.AnalyticsConfig, with_views: bool = True) -> dict[str, dict[str, int]]:
     if not cfg.enabled:
         log.warning("analytics.enabled=false — сбор не запускаю")
         return {}
     session = olx_session()
     report: dict[str, dict[str, int]] = {}
+    archive_path = archive_db_path(cfg)
     with Store(cfg.db_path) as store:
         for category in cfg.categories:
             if not category.enabled:
@@ -304,6 +328,9 @@ def run_once(cfg: config.AnalyticsConfig, with_views: bool = True) -> dict[str, 
         if cfg.collector.refresh_per_run > 0:
             report["refresh"] = collect_refresh(store, cfg, session)
         report["outliers"] = aggregate.recompute_outliers(store, cfg.outliers)
+        report["daily"] = {"rows": aggregate.build_daily_recent(store, 2)}
+        if cfg.archive.enabled:
+            report["archive"] = maybe_archive(store, cfg, archive_path)
         if with_views:
             report["views"] = collect_views(store, cfg, session)
         report["total"] = store.counts()
@@ -317,6 +344,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--views", action="store_true", help="только просмотры")
     parser.add_argument("--no-views", action="store_true", help="без просмотров")
     parser.add_argument("--reclassify", action="store_true", help="пересчитать классификацию и выбросы по базе")
+    parser.add_argument("--aggregate", action="store_true", help="перестроить дневные агрегаты за 30 дней")
+    parser.add_argument("--archive", action="store_true", help="принудительно перенести закрытые объявления в архив")
     args = parser.parse_args(argv)
 
     logging.basicConfig(
@@ -327,6 +356,20 @@ def main(argv: list[str] | None = None) -> int:
     if args.reclassify:
         with Store(cfg.db_path) as store:
             log.info("переклассификация: %s", reclassify_all(store, cfg))
+        return 0
+
+    if args.aggregate:
+        with Store(cfg.db_path) as store:
+            rows = aggregate.build_daily_recent(store, 30)
+            log.info("агрегаты: строк=%s", rows)
+        return 0
+
+    if args.archive:
+        with Store(cfg.db_path) as store:
+            result = aggregate.archive_old(
+                store, archive_db_path(cfg), after_days=cfg.archive.after_days,
+            )
+            log.info("архив: %s", result)
         return 0
 
     if not cfg.enabled:

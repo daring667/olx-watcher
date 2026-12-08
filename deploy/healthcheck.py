@@ -127,6 +127,22 @@ def analytics_problems(cfg=None) -> list[str]:
                 if hours > allowed_hours:
                     problems.append(f"аналитика: просмотры не снимались {hours:.0f} ч.")
 
+        if "market_daily" in tables:
+            last_day = connection.execute("SELECT MAX(day) FROM market_daily").fetchone()[0]
+            import datetime as _dt
+            today = _dt.datetime.now(_dt.timezone(_dt.timedelta(hours=5))).date()
+            if last_day is None:
+                first_ts = connection.execute("SELECT MIN(first_seen) FROM ads").fetchone()[0]
+                if first_ts is not None and now - float(first_ts) > 2 * 86400:
+                    problems.append("аналитика: дневные агрегаты не построены")
+            else:
+                try:
+                    stale_days = (today - _dt.date.fromisoformat(str(last_day))).days
+                except ValueError:
+                    stale_days = 99
+                if stale_days > 2:
+                    problems.append(f"аналитика: дневные агрегаты устарели на {stale_days} дн.")
+
         if "request_log" in tables:
             failures = connection.execute(
                 "SELECT COUNT(*) FROM request_log "

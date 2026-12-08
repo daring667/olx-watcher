@@ -200,3 +200,30 @@ journalctl -u olx-analytics -n 50 --no-pager
 .venv/bin/python -m analytics.review stats
 ```
 
+## Live + Архив и админ-аналитика (этап 4)
+
+Код: `analytics/aggregate.py` (`build_daily*`, `archive_old`), раздел «📊 Аналитика»
+в `dashboard.py` (`/analytics`, `/analytics/queue`, `/analytics/quality`, `/analytics/group`).
+
+Правило хранения (зафиксировано в плане):
+
+- **Live (`data/analytics.sqlite3`)**: активные объявления, закрытые за последние
+  **45 дней** (окна склейки `life_id` — 30 дней и `MAD` — 45 дней), `labels`,
+  `review_queue`, `archived_ids` и **постоянные** `market_daily`.
+- **Архив (`data/analytics_archive.sqlite3`)**: закрытые карточки старше 45 дней
+  вместе с `ad_snapshots` и `view_snapshots` — сырые данные сохраняются бессрочно.
+- Графики за день/неделю/месяц/год/всё время строятся по `market_daily`
+  (медиана, p25/p75, средняя, активные/новые/снятые, `sold_proxy`, просмотры
+  по группе, категории и региону) — мгновенно и без чтения архива.
+
+Команды обслуживания:
+
+```bash
+.venv/bin/python -m analytics.collector --aggregate   # перестроить агрегаты за 30 дней
+.venv/bin/python -m analytics.collector --archive     # принудительный перенос в архив
+```
+
+В обычном цикле агрегаты за сегодня/вчера пересчитываются каждый проход,
+архивация — не чаще раза в сутки. `olx-backup` копирует Live ежечасно,
+а архив — раз в сутки.
+

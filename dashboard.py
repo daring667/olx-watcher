@@ -138,6 +138,8 @@ NAV = [
     ("🎮 Личный режим", [("/gpu", "🚫", "Отсеянные"), ("/gpu/passed", "✅", "Прошли фильтр"),
                          ("/gpu/today", "🆕", "За сегодня"), ("/gpu/mining", "⛏", "Майнинговые"),
                          ("/gpu/market", "📈", "Рынок"), ("/gpu/all", "📋", "Все объявления")]),
+    ("📊 Аналитика", [("/analytics", "📈", "Рынок"), ("/analytics/queue", "🗂", "Очередь проверки"),
+                      ("/analytics/quality", "🎯", "Качество данных")]),
 ]
 
 
@@ -194,6 +196,29 @@ def feed_db():
     """База платного бота (FeedDB создаёт недостающие таблицы и колонки)."""
     from feed_db import FeedDB
     return FeedDB(connect())
+
+
+def analytics_path() -> Path:
+    """Путь к аналитической базе из config.yaml (секция analytics.db_path)."""
+    try:
+        import yaml
+        raw = yaml.safe_load((ROOT / "config.yaml").read_text(encoding="utf-8")) or {}
+        rel = ((raw.get("analytics") or {}).get("db_path") or "data/analytics.sqlite3")
+        path = Path(rel)
+        return path if path.is_absolute() else ROOT / path
+    except Exception:
+        return ROOT / "data" / "analytics.sqlite3"
+
+
+def analytics_connect():
+    """Read-only соединение с аналитикой; None, пока сборщик не создал базу."""
+    path = analytics_path()
+    if not path.exists():
+        return None
+    con = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=10)
+    con.execute("PRAGMA query_only=ON")
+    con.row_factory = sqlite3.Row
+    return con
 
 
 def money(value) -> str:
@@ -909,6 +934,305 @@ def gpu_market():
     body = (chart("Средняя цена по моделям", points, "bar", "money", "по прошедшим фильтр") +
             "<h2>По моделям</h2>" + table(["Модель", "#Объявлений", "#Мин", "#Средняя", "#Макс"], lines))
     return layout("Рынок видеокарт", "/gpu/market", body, "Модели — по поколениям, от старых к новым.")
+
+
+# --- 📊 Аналитика -----------------------------------------------------------------
+ANALYTICS_CATEGORIES = [
+    ("gpu", "Видеокарты"), ("cpu", "Процессоры"), ("mb", "Материнские платы"),
+    ("ram", "Память"), ("storage", "Накопители"), ("psu", "Блоки питания"),
+    ("case", "Корпуса"), ("monitor", "Мониторы"), ("cooling", "Охлаждение"),
+]
+ANALYTICS_PERIODS = {"7": 7, "30": 30, "90": 90, "365": 365, "all": None}
+
+
+def _analytics_empty(title: str, active: str) -> str:
+    return layout(title, active,
+                  "<div class='card empty'>Аналитика пока не собрана: нет базы "
+                  "<code>analytics.sqlite3</code> или в ней ещё нет объявлений.</div>")
+
+
+@app.get("/analytics")
+def analytics_overview():
+    con = analytics_connect()
+    if con is None or not table_exists(con, "ads"):
+        if con:
+            con.close()
+        return _analytics_empty("Аналитика: рынок", "/analytics")
+
+    cat = request.args.get("cat", "gpu")
+    if cat not in dict(ANALYTICS_CATEGORIES):
+        cat = "gpu"
+    period_key = request.args.get("period", "30")
+    if period_key not in ANALYTICS_PERIODS:
+        period_key = "30"
+    days = ANALYTICS_PERIODS[period_key]
+    now = time.time()
+    day_ago = now - 86400
+
+    active_n = con.execute(
+        "SELECT COUNT(*) FROM ads WHERE decision='accepted' AND status='active'"
+    ).fetchone()[0]
+    new_24 = con.execute(
+        "SELECT COUNT(*) FROM ads WHERE decision='accepted' AND first_seen>=?", (day_ago,)
+    ).fetchone()[0]
+    closed_24 = con.execute(
+        "SELECT COUNT(*) FROM ads WHERE decision='accepted' AND closed_at>=?", (day_ago,)
+    ).fetchone()[0]
+    queue_n = con.execute(
+        "SELECT COUNT(*) FROM review_queue WHERE status='open'"
+    ).fetchone()[0] if table_exists(con, "review_queue") else 0
+    archived_n = con.execute("SELECT COUNT(*) FROM archived_ids").fetchone()[0] \
+        if table_exists(con, "archived_ids") else 0
+
+    chips = "".join(
+        f"<a href='/analytics?{urlencode({'cat': c, 'period': period_key})}' "
+        f"class='{'on' if c == cat else ''}'>{escape(name)}</a>"
+        for c, name in ANALYTICS_CATEGORIES)
+    period_chips = "".join(
+        f"<a href='/analytics?{urlencode({'cat': cat, 'period': p})}' "
+        f"class='{'on' if p == period_key else ''}'>"
+        f"{'Всё время' if p == 'all' else p + ' дн.'}</a>"
+        for p in ANALYTICS_PERIODS)
+
+    # Дневные агрегаты выбранной категории (market_daily хранится в Live постоянно)
+    series_sql = ("SELECT day, median_price, active_n FROM market_daily "
+                  "WHERE group_key=? AND region=''")
+    series_params: list = [f"cat:{cat}"]
+    if days:
+        series_sql += " AND day>=date('now', ?)"
+        series_params.append(f"-{days} days")
+    series_sql += " ORDER BY day"
+    series = con.execute(series_sql, series_params).fetchall()
+    median_points = [(r["day"][5:], r["median_price"]) for r in series if r["median_price"]]
+    active_points = [(r["day"][5:], r["active_n"]) for r in series]
+
+    latest_day = con.execute("SELECT MAX(day) FROM market_daily").fetchone()[0]
+    group_rows = con.execute(
+        """
+        SELECT a.group_key,
+               COUNT(*) cnt,
+               CAST(AVG(a.price) AS INTEGER) avg_price,
+               (SELECT md.median_price FROM market_daily md
+                WHERE md.group_key = a.group_key AND md.region = '' AND md.day = ?
+                ORDER BY md.day DESC LIMIT 1) median_price
+        FROM ads a
+        WHERE a.decision='accepted' AND a.status='active' AND a.group_key LIKE ?
+        GROUP BY a.group_key
+        ORDER BY cnt DESC LIMIT 30
+        """,
+        (latest_day, f"{cat}/%"),
+    ).fetchall() if latest_day else []
+
+    region_rows = con.execute(
+        """
+        SELECT region, active_n, median_price FROM market_daily
+        WHERE group_key=? AND region != '' AND day=?
+        ORDER BY active_n DESC LIMIT 20
+        """,
+        (f"cat:{cat}", latest_day),
+    ).fetchall() if latest_day else []
+
+    con.close()
+
+    group_lines = "".join(
+        f"<tr><td><a href='/analytics/group?{urlencode({'key': r['group_key']})}'>"
+        f"{escape(r['group_key'])}</a></td><td class=num>{r['cnt']}</td>"
+        f"<td class=num>{money(r['median_price'])}</td><td class=num>{money(r['avg_price'])}</td></tr>"
+        for r in group_rows) or "<tr><td colspan=4 class=muted>Пока пусто</td></tr>"
+    region_lines = "".join(
+        f"<tr><td>{escape(r['region'])}</td><td class=num>{r['active_n']}</td>"
+        f"<td class=num>{money(r['median_price'])}</td></tr>"
+        for r in region_rows) or "<tr><td colspan=3 class=muted>Пока пусто</td></tr>"
+
+    body = (
+        f"<div class='grid g4'>"
+        f"{tile('Активных в аналитике', num(active_n), f'в архиве: {num(archived_n)}', hero=True)}"
+        f"{tile('Новых за 24 ч', num(new_24))}"
+        f"{tile('Снято за 24 ч', num(closed_24))}"
+        f"{tile('Очередь проверки', num(queue_n), 'разобрать →' if queue_n else '', href='/analytics/queue')}"
+        f"</div>"
+        f"<div class=toolbar style='margin-top:14px'><div class='chips'>{chips}</div></div>"
+        f"<div class=toolbar><div class='chips'>{period_chips}</div></div>"
+        f"<div class='grid g2' style='margin-top:12px'>"
+        f"{chart('Медианная цена, ₸', median_points, 'line', 'money', dict(ANALYTICS_CATEGORIES)[cat])}"
+        f"{chart('Активных объявлений', active_points, 'line', '', dict(ANALYTICS_CATEGORIES)[cat])}"
+        f"</div>"
+        f"<h2>Группы: {escape(dict(ANALYTICS_CATEGORIES)[cat])}</h2>"
+        f"<div class=table-wrap><table><thead><tr><th>Группа</th><th class=num>Активных</th>"
+        f"<th class=num>Медиана</th><th class=num>Средняя</th></tr></thead><tbody>{group_lines}</tbody></table></div>"
+        f"<h2>Регионы</h2>"
+        f"<div class=table-wrap><table><thead><tr><th>Регион</th><th class=num>Активных</th>"
+        f"<th class=num>Медиана</th></tr></thead><tbody>{region_lines}</tbody></table></div>"
+    )
+    return layout("Аналитика: рынок", "/analytics", body,
+                  "Дневные агрегаты хранятся в боевой базе постоянно; карточки старше "
+                  "45 дней после снятия уезжают в архив. Время — Алматы.")
+
+
+@app.get("/analytics/group")
+def analytics_group():
+    key = request.args.get("key", "").strip()
+    con = analytics_connect()
+    if con is None or not table_exists(con, "ads") or not key:
+        if con:
+            con.close()
+        return _analytics_empty("Аналитика: группа", "/analytics")
+    rows = con.execute(
+        """
+        SELECT ad_id, title, price, city, region, status, url, first_seen
+        FROM ads WHERE group_key=? ORDER BY first_seen DESC LIMIT 30
+        """,
+        (key,),
+    ).fetchall()
+    series = con.execute(
+        "SELECT day, median_price, active_n, views_delta FROM market_daily "
+        "WHERE group_key=? AND region='' ORDER BY day",
+        (key,),
+    ).fetchall()
+    con.close()
+    def _ad_title(r) -> str:
+        text = escape((r["title"] or "")[:60])
+        if r["url"]:
+            return f"<a href='{escape(r['url'], quote=True)}' target=_blank rel=noopener>{text}</a>"
+        return text
+
+    lines = "".join(
+        f"<tr><td>{_ad_title(r)}</td>"
+        f"<td class=num>{money(r['price'])}</td><td>{escape(r['city'] or r['region'] or '—')}</td>"
+        f"<td>{escape(r['status'] or '')}</td><td class=nowrap>{dt(r['first_seen'])}</td></tr>"
+        for r in rows) or "<tr><td colspan=5 class=muted>Пока пусто</td></tr>"
+    median_points = [(r["day"][5:], r["median_price"]) for r in series if r["median_price"]]
+    active_points = [(r["day"][5:], r["active_n"]) for r in series]
+    body = (
+        f"<p><a href='/analytics'>← Рынок</a></p>"
+        f"<div class='grid g2'>"
+        f"{chart('Медианная цена, ₸', median_points, 'line', 'money', key)}"
+        f"{chart('Активных объявлений', active_points, 'line', '', key)}"
+        f"</div><h2>Последние объявления: {escape(key)}</h2>"
+        f"<div class=table-wrap><table><thead><tr><th>Объявление</th><th class=num>Цена</th>"
+        f"<th>Город</th><th>Статус</th><th>Появилось</th></tr></thead><tbody>{lines}</tbody></table></div>"
+    )
+    return layout(f"Группа: {key[:40]}", "/analytics", body, "Цены и активность по дням из market_daily.")
+
+
+@app.get("/analytics/queue")
+def analytics_queue():
+    con = analytics_connect()
+    if con is None or not table_exists(con, "review_queue"):
+        if con:
+            con.close()
+        return _analytics_empty("Аналитика: очередь проверки", "/analytics/queue")
+    rows = con.execute(
+        """
+        SELECT q.ad_id, q.source, q.reason, a.title, a.price, a.currency,
+               a.city, a.group_key, a.decision, a.confidence_raw, a.url
+        FROM review_queue q JOIN ads a ON a.ad_id = q.ad_id
+        WHERE q.status='open' ORDER BY q.priority ASC, q.created_at ASC LIMIT 100
+        """
+    ).fetchall()
+    con.close()
+    if not rows:
+        body = "<div class='card empty'>Очередь пуста — все спорные и аудит разобраны.</div>"
+        return layout("Аналитика: очередь проверки", "/analytics/queue", body)
+    cards = []
+    for r in rows:
+        price = f"{r['price']:,} {r['currency'] or ''}".replace(",", " ") if r["price"] is not None else "—"
+        title = escape((r["title"] or "")[:80])
+        if r["url"]:
+            title = f"<a href='{escape(r['url'], quote=True)}' target=_blank rel=noopener>{title}</a>"
+        conf = f"{r['confidence_raw']:.2f}" if r["confidence_raw"] is not None else "—"
+        cards.append(
+            f"<div class='card' style='margin-bottom:10px'>"
+            f"<b>{title}</b> <span class='pill warn'>{escape(r['source'])}</span> "
+            f"<span class='pill'>{escape(r['reason'])}</span> "
+            f"<span class='pill accent'>{escape(r['group_key'] or 'без группы')}</span> "
+            f"<span class=muted>{escape(price)} · {escape(r['city'] or '')} · уверенность {conf}</span>"
+            f"<form class=inline method=post style='margin-top:8px' "
+            f"action='/analytics/queue/{escape(r['ad_id'])}/accept'>"
+            f"<input name=group value='{escape(r['group_key'] or '', quote=True)}' placeholder='группа' style='width:220px'>"
+            f"<input name=comment placeholder='комментарий' style='width:220px'>"
+            f"<button>✅ В аналитику</button></form> "
+            f"<form class=inline method=post action='/analytics/queue/{escape(r['ad_id'])}/reject'>"
+            f"<input name=comment placeholder='причина' style='width:220px'>"
+            f"<select name=tag><option value=''>тег причины…</option>"
+            f"<option>не тот товар</option><option>комплект</option><option>запчасти</option>"
+            f"<option>цена-приманка</option><option>дубль</option><option>другое</option></select>"
+            f"<button class=danger>❌ Не в аналитику</button></form> "
+            f"<form class=inline method=post action='/analytics/queue/{escape(r['ad_id'])}/skip'>"
+            f"<button class=ghost>Пропустить</button></form></div>"
+        )
+    return layout("Аналитика: очередь проверки", "/analytics/queue", "".join(cards),
+                  "Спорные объявления, пограничные аномалии цены и случайный аудит 1–2%.")
+
+
+@app.post("/analytics/queue/<ad_id>/accept")
+def analytics_queue_accept(ad_id: str):
+    from analytics.review import resolve
+    from analytics.store import Store
+    group = (request.form.get("group") or "").strip() or None
+    comment = (request.form.get("comment") or "").strip() or None
+    with Store(analytics_path()) as store:
+        resolve(store, ad_id, "accepted", group_key=group, comment=comment, by="dashboard")
+    return back("/analytics/queue", "Объявление принято в аналитику")
+
+
+@app.post("/analytics/queue/<ad_id>/reject")
+def analytics_queue_reject(ad_id: str):
+    from analytics.review import resolve
+    from analytics.store import Store
+    comment = (request.form.get("comment") or "").strip() or None
+    tag = (request.form.get("tag") or "").strip()
+    with Store(analytics_path()) as store:
+        resolve(store, ad_id, "rejected", tags=[tag] if tag else (), comment=comment, by="dashboard")
+    return back("/analytics/queue", "Объявление отклонено")
+
+
+@app.post("/analytics/queue/<ad_id>/skip")
+def analytics_queue_skip(ad_id: str):
+    from analytics.review import skip as review_skip
+    from analytics.store import Store
+    with Store(analytics_path()) as store:
+        review_skip(store, ad_id)
+    return back("/analytics/queue", "Пропущено")
+
+
+@app.get("/analytics/quality")
+def analytics_quality():
+    con = analytics_connect()
+    if con is None or not table_exists(con, "ads"):
+        if con:
+            con.close()
+        return _analytics_empty("Аналитика: качество данных", "/analytics/quality")
+    from analytics.aggregate import audit_metrics
+    metrics = audit_metrics(con)
+    by_decision = con.execute(
+        "SELECT decision, COUNT(*) c FROM ads GROUP BY decision ORDER BY c DESC"
+    ).fetchall()
+    outliers_n = con.execute("SELECT COUNT(*) FROM ads WHERE price_outlier=1").fetchone()[0]
+    excluded_n = con.execute("SELECT COUNT(*) FROM ads WHERE in_stats=0").fetchone()[0]
+    con.close()
+    prec = metrics["precision_accepted"]
+    false_rej = metrics["false_rejected_rate"]
+    tiles = (
+        f"<div class='grid g4'>"
+        f"{tile('Точность accepted (аудит)', f'{prec * 100:.0f}%' if prec is not None else '—', f'проверено: {metrics["audit_accepted_total"]}', hero=True)}"
+        f"{tile('Ложные rejected', f'{false_rej * 100:.0f}%' if false_rej is not None else '—', f'проверено: {metrics["audit_rejected_total"]}')}"
+        f"{tile('Открыто в очереди', num(metrics['open_total']), f"disputed: {metrics['open_disputed']}, аудит: {metrics['open_audit']}", href='/analytics/queue')}"
+        f"{tile('Меток всего', num(metrics['labels_total']), f'разобрано disputed: {metrics["disputed_resolved"]}')} "
+        f"</div>"
+        f"<div class='grid g3' style='margin-top:12px'>"
+        f"{tile('Выбросов цены', num(outliers_n), 'в базе, но не в статистике')}"
+        f"{tile('Исключено из статистики', num(excluded_n), 'договорная, обмен, non-KZT, выбросы')}"
+        f"{tile('Разобрано disputed', num(metrics['disputed_resolved']))}"
+        f"</div>"
+    )
+    lines = "".join(
+        f"<tr><td>{escape(r['decision'] or 'без решения')}</td><td class=num>{r['c']}</td></tr>"
+        for r in by_decision)
+    body = tiles + "<h2>Объявления по решениям классификатора</h2>" + table(
+        ["Решение", "#Объявлений"], lines.splitlines() or [lines], "Пока пусто")
+    return layout("Аналитика: качество данных", "/analytics/quality", body,
+                  "Аудит 1–2% accepted/rejected: точность принятых и доля ложных отказов.")
 
 
 # Старые адреса личного режима — на новые, чтобы закладки не ломались.

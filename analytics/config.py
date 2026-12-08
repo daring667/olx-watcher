@@ -78,6 +78,15 @@ class AuditConfig:
 
 
 @dataclass(frozen=True)
+class ArchiveConfig:
+    """Перенос закрытых объявлений из Live в архивную базу."""
+
+    enabled: bool = True
+    after_days: int = 45
+    path: str = "data/analytics_archive.sqlite3"
+
+
+@dataclass(frozen=True)
 class LifecycleConfig:
     """Склейка перевыкладок и определение причины снятия."""
 
@@ -108,6 +117,7 @@ class AnalyticsConfig:
     classifier: ClassifierConfig = ClassifierConfig()
     outliers: OutlierConfig = OutlierConfig()
     audit: AuditConfig = AuditConfig()
+    archive: ArchiveConfig = ArchiveConfig()
     lifecycle: LifecycleConfig = LifecycleConfig()
     categories: tuple[CategoryConfig, ...] = _default_categories()
 
@@ -153,6 +163,7 @@ def load(path: Path | None = None) -> AnalyticsConfig:
     raw_classifier = raw.get("classifier") or {}
     raw_outliers = raw.get("outliers") or {}
     raw_audit = raw.get("audit") or {}
+    raw_archive = raw.get("archive") or {}
     raw_lifecycle = raw.get("lifecycle") or {}
     db_path = raw.get("db_path") or "data/analytics.sqlite3"
     db = Path(db_path)
@@ -192,6 +203,11 @@ def load(path: Path | None = None) -> AnalyticsConfig:
             min_price_kzt=max(0, int(raw_outliers.get("min_price_kzt", 1000))),
         ),
         audit=AuditConfig(ratio=max(0.0, min(1.0, float(raw_audit.get("ratio", 0.015))))),
+        archive=ArchiveConfig(
+            enabled=bool(raw_archive.get("enabled", True)),
+            after_days=max(1, int(raw_archive.get("after_days", 45))),
+            path=str(raw_archive.get("path") or "data/analytics_archive.sqlite3"),
+        ),
         lifecycle=LifecycleConfig(
             relist_window_days=max(1, int(raw_lifecycle.get("relist_window_days", 30))),
             title_similarity=max(0.1, min(1.0, float(raw_lifecycle.get("title_similarity", 0.7)))),

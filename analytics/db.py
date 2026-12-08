@@ -128,6 +128,38 @@ CREATE TABLE IF NOT EXISTS labels (
 
 CREATE INDEX IF NOT EXISTS labels_ad ON labels(ad_id, created_at);
 CREATE INDEX IF NOT EXISTS labels_source ON labels(source, created_at);
+
+-- Этап 4: постоянные дневные агрегаты рынка (Live). По ним мгновенно строятся
+-- графики за день / неделю / месяц / год / всё время без чтения архива.
+CREATE TABLE IF NOT EXISTS market_daily (
+    day          TEXT NOT NULL,              -- YYYY-MM-DD (Asia/Almaty)
+    group_key    TEXT NOT NULL,              -- точная группа или 'cat:<категория>'
+    region       TEXT NOT NULL DEFAULT '',   -- '' = весь Казахстан
+    active_n     INTEGER NOT NULL DEFAULT 0,
+    new_n        INTEGER NOT NULL DEFAULT 0,
+    closed_n     INTEGER NOT NULL DEFAULT 0,
+    sold_proxy_n INTEGER NOT NULL DEFAULT 0,
+    expired_n    INTEGER NOT NULL DEFAULT 0,
+    deleted_n    INTEGER NOT NULL DEFAULT 0,
+    median_price INTEGER,
+    p25_price    INTEGER,
+    p75_price    INTEGER,
+    mean_price   INTEGER,
+    views_total  INTEGER,
+    views_delta  INTEGER,
+    outliers_n   INTEGER NOT NULL DEFAULT 0,
+    excluded_n   INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY(day, group_key, region)
+);
+
+CREATE INDEX IF NOT EXISTS market_daily_group_day ON market_daily(group_key, day);
+
+-- Лёгкий индекс перенесённых в архив объявлений: по нему сборщик не скачивает
+-- архивные карточки повторно, если они снова встретятся в выдаче.
+CREATE TABLE IF NOT EXISTS archived_ids (
+    ad_id       TEXT PRIMARY KEY,
+    archived_at REAL NOT NULL
+);
 """
 
 # Колонки, добавленные после первого запуска. SQLite не умеет

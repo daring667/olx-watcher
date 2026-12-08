@@ -5,11 +5,16 @@ import hashlib
 import json
 import statistics
 import time
+from datetime import date, datetime, timedelta, timezone
 from difflib import SequenceMatcher
+from pathlib import Path
 
+from . import db as analytics_db
 from .classify import normalize
 from .config import LifecycleConfig, OutlierConfig
 from .store import Store, parse_iso_ts
+
+ALMATY = timezone(timedelta(hours=5))
 
 
 # ----------------------------------------------------------------------
@@ -416,3 +421,222 @@ def audit_metrics(connection) -> dict[str, object]:
         "audit_rejected_total": rejected_total,
         "false_rejected_rate": round(false_rejected / rejected_total, 4) if rejected_total else None,
     }
+
+
+# ----------------------------------------------------------------------
+# 4. Дневные агрегаты рынка (market_daily) — постоянная история для графиков
+# ----------------------------------------------------------------------
+def _quantile(sorted_values: list[int], q: float) -> int | None:
+    if not sorted_values:
+        return None
+    if len(sorted_values) == 1:
+        return int(sorted_values[0])
+    pos = q * (len(sorted_values) - 1)
+    lo = int(pos)
+    hi = min(lo + 1, len(sorted_values) - 1)
+    frac = pos - lo
+    return int(round(sorted_values[lo] * (1 - frac) + sorted_values[hi] * frac))
+
+
+def build_daily(store: Store, day: date) -> int:
+    """Пересчитывает строки `market_daily` за один день (Asia/Almaty).
+
+    Строки: точная группа (`group_key`), категория (`cat:<prefix>`) и
+    категория×регион. Ценовые квантили считаются по текущим `in_stats`
+    объявлениям (исторические дни — приближение v1, дневной пересчёт
+    сегодня/вчера даёт точные свежие точки).
+    """
+    day_start = datetime(day.year, day.month, day.day, tzinfo=ALMATY).timestamp()
+    day_end = day_start + 86400
+
+    rows = store.connection.execute(
+        """
+        SELECT ad_id, group_key, region, status, first_seen, closed_at,
+               exit_kind, price, in_stats, price_outlier
+        FROM ads
+        WHERE group_key IS NOT NULL AND group_key != ''
+        """
+    ).fetchall()
+
+    views_by_ad: dict[str, tuple[int, int | None]] = {}
+    for ad_id, delta_sum, last_views in store.connection.execute(
+        """
+        SELECT ad_id,
+               COALESCE(SUM(views_delta), 0),
+               (SELECT views FROM view_snapshots v
+                WHERE v.ad_id = s.ad_id AND v.ts < ? ORDER BY v.ts DESC LIMIT 1)
+        FROM view_snapshots s
+        WHERE s.ts >= ? AND s.ts < ?
+        GROUP BY ad_id
+        """,
+        (day_end, day_start, day_end),
+    ).fetchall():
+        views_by_ad[ad_id] = (int(delta_sum or 0), last_views)
+
+    def category_of(group_key: str) -> str:
+        prefix = group_key.split("/", 1)[0]
+        return "storage" if prefix in ("ssd", "hdd") else prefix
+
+    def is_active_on(row, ts_end: float) -> bool:
+        if row["first_seen"] > ts_end:
+            return False
+        return row["closed_at"] is None or row["closed_at"] > ts_end
+
+    def make_row(key: str, region: str, subset) -> tuple:
+        active = [r for r in subset if is_active_on(r, day_end)]
+        new_n = sum(1 for r in subset if day_start <= r["first_seen"] < day_end)
+        closed = [r for r in subset if r["closed_at"] is not None and day_start <= r["closed_at"] < day_end]
+        prices = sorted(r["price"] for r in active if r["in_stats"] and r["price"])
+        delta = sum(views_by_ad.get(r["ad_id"], (0, None))[0] for r in subset)
+        totals = [v[1] for r in subset if (v := views_by_ad.get(r["ad_id"])) and v[1] is not None]
+        return (
+            day.isoformat(), key, region,
+            len(active), new_n, len(closed),
+            sum(1 for r in closed if r["exit_kind"] == "sold_proxy"),
+            sum(1 for r in closed if r["exit_kind"] == "expired"),
+            sum(1 for r in closed if r["exit_kind"] == "deleted"),
+            _quantile(prices, 0.5), _quantile(prices, 0.25), _quantile(prices, 0.75),
+            int(round(statistics.mean(prices))) if prices else None,
+            sum(totals) if totals else None,
+            delta if delta or totals else None,
+            sum(1 for r in active if r["price_outlier"]),
+            sum(1 for r in active if not r["in_stats"]),
+        )
+
+    out: list[tuple] = []
+    by_group: dict[str, list] = {}
+    by_cat: dict[str, list] = {}
+    by_cat_region: dict[tuple[str, str], list] = {}
+    for row in rows:
+        by_group.setdefault(row["group_key"], []).append(row)
+        cat = category_of(row["group_key"])
+        by_cat.setdefault(cat, []).append(row)
+        by_cat_region.setdefault((cat, row["region"] or ""), []).append(row)
+
+    for key, subset in by_group.items():
+        out.append(make_row(key, "", subset))
+    for cat, subset in by_cat.items():
+        out.append(make_row(f"cat:{cat}", "", subset))
+    for (cat, region), subset in by_cat_region.items():
+        if region:
+            out.append(make_row(f"cat:{cat}", region, subset))
+
+    store.connection.executemany(
+        """
+        INSERT INTO market_daily(
+            day, group_key, region, active_n, new_n, closed_n,
+            sold_proxy_n, expired_n, deleted_n,
+            median_price, p25_price, p75_price, mean_price,
+            views_total, views_delta, outliers_n, excluded_n
+        ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(day, group_key, region) DO UPDATE SET
+            active_n = excluded.active_n, new_n = excluded.new_n,
+            closed_n = excluded.closed_n, sold_proxy_n = excluded.sold_proxy_n,
+            expired_n = excluded.expired_n, deleted_n = excluded.deleted_n,
+            median_price = excluded.median_price, p25_price = excluded.p25_price,
+            p75_price = excluded.p75_price, mean_price = excluded.mean_price,
+            views_total = excluded.views_total, views_delta = excluded.views_delta,
+            outliers_n = excluded.outliers_n, excluded_n = excluded.excluded_n
+        """,
+        out,
+    )
+    store.connection.commit()
+    return len(out)
+
+
+def build_daily_recent(store: Store, days: int = 2, *, now: float | None = None) -> int:
+    """Пересчитывает агрегаты за последние `days` дней включительно с сегодняшним."""
+    today = datetime.fromtimestamp(time.time() if now is None else now, tz=ALMATY).date()
+    total = 0
+    for offset in range(days - 1, -1, -1):
+        total += build_daily(store, today - timedelta(days=offset))
+    return total
+
+
+# ----------------------------------------------------------------------
+# 5. Архивация: перенос закрытых объявлений из Live в архивную базу
+# ----------------------------------------------------------------------
+def archive_old(
+    store: Store,
+    archive_path: str | Path,
+    *,
+    after_days: int = 45,
+    now: float | None = None,
+) -> dict[str, int]:
+    """Переносит закрытые объявления старше `after_days` в архивную базу.
+
+    Вместе с карточкой переносятся её `ad_snapshots` и `view_snapshots`;
+    `labels` и закрытая очередь остаются в Live, `ad_id` — в `archived_ids`.
+    """
+    stamp = time.time() if now is None else now
+    cutoff = stamp - after_days * 86400
+    candidates = [
+        row[0]
+        for row in store.connection.execute(
+            """
+            SELECT ad_id FROM ads
+            WHERE status != 'active'
+              AND COALESCE(closed_at, last_seen, first_seen) < ?
+              AND ad_id NOT IN (
+                  SELECT ad_id FROM review_queue WHERE status = 'open'
+              )
+            ORDER BY COALESCE(closed_at, last_seen, first_seen) ASC
+            """,
+            (cutoff,),
+        ).fetchall()
+    ]
+    if not candidates:
+        return {"archived": 0, "snapshots": 0, "views": 0}
+
+    archive_path = Path(archive_path)
+    analytics_db.init(archive_path)
+    placeholders = ", ".join("?" * len(candidates))
+
+    def columns(table: str) -> list[str]:
+        return [r[1] for r in store.connection.execute(f"PRAGMA table_info({table})")]
+
+    ads_cols = columns("ads")
+    snap_cols = columns("ad_snapshots")
+    view_cols = columns("view_snapshots")
+
+    conn = store.connection
+    conn.execute("ATTACH DATABASE ? AS archive", (str(archive_path),))
+    try:
+        conn.execute("BEGIN")
+        conn.execute(
+            f"INSERT OR IGNORE INTO archive.ads({', '.join(ads_cols)}) "
+            f"SELECT {', '.join(ads_cols)} FROM ads WHERE ad_id IN ({placeholders})",
+            candidates,
+        )
+        conn.execute(
+            f"INSERT OR IGNORE INTO archive.ad_snapshots({', '.join(snap_cols)}) "
+            f"SELECT {', '.join(snap_cols)} FROM ad_snapshots WHERE ad_id IN ({placeholders})",
+            candidates,
+        )
+        conn.execute(
+            f"INSERT OR IGNORE INTO archive.view_snapshots({', '.join(view_cols)}) "
+            f"SELECT {', '.join(view_cols)} FROM view_snapshots WHERE ad_id IN ({placeholders})",
+            candidates,
+        )
+        conn.execute(
+            f"INSERT OR IGNORE INTO archived_ids(ad_id, archived_at) "
+            f"SELECT ad_id, ? FROM ads WHERE ad_id IN ({placeholders})",
+            [stamp, *candidates],
+        )
+        snap_n = conn.execute(
+            f"SELECT COUNT(*) FROM ad_snapshots WHERE ad_id IN ({placeholders})", candidates
+        ).fetchone()[0]
+        view_n = conn.execute(
+            f"SELECT COUNT(*) FROM view_snapshots WHERE ad_id IN ({placeholders})", candidates
+        ).fetchone()[0]
+        conn.execute(f"DELETE FROM view_snapshots WHERE ad_id IN ({placeholders})", candidates)
+        conn.execute(f"DELETE FROM ad_snapshots WHERE ad_id IN ({placeholders})", candidates)
+        conn.execute(f"DELETE FROM ads WHERE ad_id IN ({placeholders})", candidates)
+        conn.execute("COMMIT")
+    except Exception:
+        conn.execute("ROLLBACK")
+        raise
+    finally:
+        conn.execute("DETACH DATABASE archive")
+
+    return {"archived": len(candidates), "snapshots": int(snap_n), "views": int(view_n)}
