@@ -336,7 +336,7 @@ analytics:
   # Просмотры — публичный GraphQL OLX, снимаем пачками по 100.
   pageviews:
     enabled: true
-    batch_size: 100
+    batch_size: 50
     every_hours: 8
   # Поток новинок: листаем, пока не встретили known_streak известных подряд.
   collector:

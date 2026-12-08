@@ -34,7 +34,7 @@ class BudgetConfig:
 @dataclass(frozen=True)
 class PageViewsConfig:
     enabled: bool = True
-    batch_size: int = 100
+    batch_size: int = 50
     every_hours: float = 8.0
 
 
@@ -123,7 +123,7 @@ def load(path: Path | None = None) -> AnalyticsConfig:
         ),
         pageviews=PageViewsConfig(
             enabled=bool(raw_views.get("enabled", True)),
-            batch_size=max(1, int(raw_views.get("batch_size", 100))),
+            batch_size=max(1, int(raw_views.get("batch_size", 50))),
             every_hours=max(0.1, float(raw_views.get("every_hours", 8.0))),
         ),
         collector=CollectorConfig(

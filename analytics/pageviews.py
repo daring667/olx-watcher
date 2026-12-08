@@ -65,13 +65,19 @@ def fetch(
     *,
     session: impersonated.Session | None = None,
     db_path=None,
-    batch_size: int = 100,
+    batch_size: int = 50,
     timeout: int = 25,
     service: str = "analytics",
     rate_per_min: float | None = None,
     burst: float | None = None,
 ) -> PageViewsResult:
-    """Снимает просмотры пачками. Ошибки не прерывают остальные пачки."""
+    """Снимает просмотры пачками. Ошибки не прерывают остальные пачки.
+
+    Пачка из 100 объявлений упирается во внутренний таймаут статистики OLX
+    («Operation timed out after 100ms»), поэтому по умолчанию 50. Если пачка
+    всё же вернула ошибки, она автоматически делится пополам и повторяется:
+    потерять одно объявление дешевле, чем весь снимок просмотров.
+    """
     result = PageViewsResult()
     clean: list[str] = []
     for raw in ad_ids:
@@ -89,8 +95,7 @@ def fetch(
     client = session or _session()
     size = max(1, int(batch_size))
 
-    for start in range(0, len(clean), size):
-        chunk = clean[start:start + size]
+    def process(chunk: list[str]) -> None:
         try:
             budget.acquire(
                 service, "pageviews", cost=1, db_path=db_path,
@@ -112,34 +117,52 @@ def fetch(
                 if status in (403, 429):
                     budget.penalize(service, "pageviews", status=status, db_path=db_path)
                 result.errors.append(f"HTTP {status}")
-                continue
+                return
 
             payload = response.json()
             if not isinstance(payload, dict):
                 result.errors.append("неожиданный ответ GraphQL")
                 _record(service, "pageviews", status=status, latency_ms=latency_ms,
                         ok=False, note="non-dict payload", db_path=db_path)
-                continue
+                return
 
             data = payload.get("data") or {}
+            values: dict[str, int | None] = {}
             for index, ad_id in enumerate(chunk):
                 node = data.get(f"a{index}") or {}
                 page_views = node.get("pageViews")
-                result.views[ad_id] = (
-                    None if page_views is None else page_views.get("pageViews")
-                )
+                values[ad_id] = None if page_views is None else page_views.get("pageViews")
 
             graph_errors = payload.get("errors") or []
             messages = [str(item.get("message", item)) for item in graph_errors]
-            result.errors.extend(messages)
             _record(
                 service, "pageviews", status=status, latency_ms=latency_ms,
                 ok=not messages, note="; ".join(messages)[:300] or None, db_path=db_path,
             )
+
+            if messages and len(chunk) > 1:
+                # Таймаут статистики OLX лечится размером пачки: делим и повторяем.
+                result.errors.extend(messages)
+                middle = len(chunk) // 2
+                process(chunk[:middle])
+                process(chunk[middle:])
+                return
+
+            result.errors.extend(messages)
+            for ad_id, views in values.items():
+                # Пустое значение при ошибке — не «ноль просмотров», а
+                # недоступные данные: такой снимок в базу не пишем.
+                if views is not None or not messages:
+                    result.views[ad_id] = views
         except Exception as error:  # сеть, JSON, блокировка базы — пачка не роняет цикл
             _record(
                 service, "pageviews", ok=False,
                 note=f"{type(error).__name__}: {error}"[:300], db_path=db_path,
             )
             result.errors.append(f"{type(error).__name__}: {error}")
+
+    for start in range(0, len(clean), size):
+        process(clean[start:start + size])
+
+    result.errors = list(dict.fromkeys(result.errors))
     return result

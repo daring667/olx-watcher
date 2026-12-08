@@ -83,6 +83,56 @@ def test_fetch_handles_graphql_errors(tmp_path):
     assert result.errors == ["SiteCode header is missing"]
 
 
+class TimeoutOnLargeBatch:
+    """Повторяет поведение OLX: большая пачка получает таймаут статистики."""
+
+    def __init__(self, values: dict[str, int], limit: int = 2):
+        self.values = values
+        self.limit = limit
+        self.calls = []
+
+    def post(self, url, headers=None, json=None, timeout=None):
+        query = json["query"]
+        ids = re.findall(r'adId: "(\d+)"', query)
+        self.calls.append(ids)
+        if len(ids) > self.limit:
+            data = {f"a{index}": {"pageViews": None} for index in range(len(ids))}
+            return FakeResponse(payload={
+                "data": data,
+                "errors": [{"message": "statsAPI_getPageViews_olxkz: Operation timed out after 100ms"}],
+            })
+        return FakeResponse(payload=_payload_for(query, self.values))
+
+
+def test_fetch_splits_batch_on_graphql_timeout(tmp_path):
+    path = tmp_path / "analytics.sqlite3"
+    db.init(path)
+    values = {"111": 1, "222": 2, "333": 3, "444": 4}
+    session = TimeoutOnLargeBatch(values)
+
+    result = pageviews.fetch(
+        list(values), session=session, db_path=path,
+        batch_size=4, rate_per_min=6000, burst=10,
+    )
+
+    assert result.views == values
+    assert any("timed out" in error for error in result.errors)
+    assert [len(call) for call in session.calls] == [4, 2, 2]
+
+
+def test_fetch_does_not_store_nulls_from_failed_batch(tmp_path):
+    path = tmp_path / "analytics.sqlite3"
+    db.init(path)
+    payload = {"data": {"a0": {"pageViews": None}},
+               "errors": [{"message": "statsAPI_getPageViews_olxkz: Operation timed out after 100ms"}]}
+    session = FakeSession([FakeResponse(payload=payload)])
+
+    result = pageviews.fetch(["111"], session=session, db_path=path, rate_per_min=6000, burst=10)
+
+    assert result.views == {}
+    assert len(result.errors) == 1
+
+
 def test_fetch_429_penalizes_budget(tmp_path):
     path = tmp_path / "analytics.sqlite3"
     db.init(path)

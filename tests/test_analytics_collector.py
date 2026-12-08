@@ -123,6 +123,27 @@ def test_collect_views_uses_active_ads(monkeypatch, tmp_path):
         assert row["views"] == 50
 
 
+def test_collect_views_skips_empty_values(monkeypatch, tmp_path):
+    """Ответ с ошибкой не должен превращаться в снимок «0 просмотров»."""
+    path = tmp_path / "analytics.sqlite3"
+    cfg = make_config(path, views_max_per_run=5)
+    monkeypatch.setattr(
+        collector.pageviews, "fetch",
+        lambda ids, **kwargs: pageviews.PageViewsResult(
+            views={ids[0]: None}, errors=["Operation timed out"],
+        ),
+    )
+    with Store(path) as database:
+        database.upsert_ad(ad(11))
+        result = collector.collect_views(database, cfg)
+
+    assert result == {"ads": 1, "updated": 0}
+    with Store(path) as database:
+        assert database.connection.execute(
+            "SELECT COUNT(*) FROM view_snapshots"
+        ).fetchone()[0] == 0
+
+
 def test_run_once_disabled_does_nothing(tmp_path):
     cfg = dataclasses.replace(config.AnalyticsConfig(), enabled=False, db_path=tmp_path / "x.sqlite3")
     assert collector.run_once(cfg) == {}

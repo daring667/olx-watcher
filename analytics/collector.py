@@ -165,6 +165,10 @@ def collect_views(
     )
     updated = 0
     for ad_id, views in result.views.items():
+        if views is None:
+            # Объявление удалено или статистика недоступна — пустой снимок
+            # только испортит прирост, поэтому не пишем.
+            continue
         store.record_views(ad_id, views)
         updated += 1
     if result.errors:
