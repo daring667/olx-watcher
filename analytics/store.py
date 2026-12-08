@@ -173,7 +173,9 @@ class Store:
             and clf.decision == "accepted"
             and clf.intent != "exchange"
             and row["status"] == "active"
-            and row["price_kind"] == "fixed"
+            # negotiable: цена указана конкретно, «торг возможен» статистику не режет.
+            # Исключаем только budget («договорная» без твёрдой цены) и прочее без цены.
+            and row["price_kind"] in ("fixed", "negotiable")
             and row["currency"] == "KZT"
             and row["price"] is not None
             and row["price"] > 0

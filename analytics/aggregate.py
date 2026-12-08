@@ -70,7 +70,7 @@ def recompute_outliers(
         ok = (
             row["decision"] == "accepted"
             and row["status"] == "active"
-            and row["price_kind"] == "fixed"
+            and row["price_kind"] in ("fixed", "negotiable")
             and row["currency"] == "KZT"
             and row["price"] is not None
             and row["price"] > cfg.min_price_kzt

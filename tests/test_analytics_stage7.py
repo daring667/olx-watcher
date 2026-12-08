@@ -94,3 +94,22 @@ def test_tiles_are_clickable(tmp_path, monkeypatch):
 
     labels = client.get("/analytics/labels")
     assert labels.status_code == 200
+
+
+def test_negotiable_price_counts_in_stats_but_budget_does_not(tmp_path):
+    path = tmp_path / "analytics.sqlite3"
+    now = time.time()
+    with Store(path) as store:
+        neg = make_ad(61, title="Видеокарта ASUS RTX 3060 12GB", price=150000)
+        neg["params"][0]["value"]["arranged"] = True
+        store.upsert_ad(neg, now=now)
+        clf = classify.classify(neg["title"], "", "videokarty")
+        from analytics.store import price_fields
+        assert price_fields(neg)[2] == "negotiable"
+        store.apply_classification("61", clf, now=now)
+        row = store.connection.execute("SELECT in_stats FROM ads WHERE ad_id='61'").fetchone()
+        assert row["in_stats"] == 1
+
+        aggregate.recompute_outliers(store, aggregate.OutlierConfig(), now=now)
+        row = store.connection.execute("SELECT in_stats FROM ads WHERE ad_id='61'").fetchone()
+        assert row["in_stats"] == 1
