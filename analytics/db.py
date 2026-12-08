@@ -91,7 +91,81 @@ CREATE TABLE IF NOT EXISTS view_snapshots (
 );
 
 CREATE INDEX IF NOT EXISTS view_snapshots_ad_ts ON view_snapshots(ad_id, ts);
+
+-- Этап 3: очередь админа и метки. Одна открытая карточка на объявление;
+-- после решения появляется метка, а карточка закрывается.
+CREATE TABLE IF NOT EXISTS review_queue (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    ad_id       TEXT NOT NULL,
+    source      TEXT NOT NULL,              -- disputed | audit
+    reason      TEXT NOT NULL,
+    priority    INTEGER NOT NULL DEFAULT 0,
+    is_audit    INTEGER NOT NULL DEFAULT 0,
+    status      TEXT NOT NULL DEFAULT 'open',  -- open | done | skipped
+    created_at  REAL NOT NULL,
+    resolved_at REAL
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS review_queue_open_ad
+    ON review_queue(ad_id) WHERE status = 'open';
+CREATE INDEX IF NOT EXISTS review_queue_status ON review_queue(status, priority, created_at);
+
+CREATE TABLE IF NOT EXISTS labels (
+    id                 INTEGER PRIMARY KEY AUTOINCREMENT,
+    ad_id              TEXT NOT NULL,
+    decision           TEXT NOT NULL,        -- accepted | rejected
+    group_key          TEXT,
+    tags               TEXT,                 -- JSON-массив причин
+    comment            TEXT,
+    features_json      TEXT,                 -- признаки на момент решения
+    source             TEXT NOT NULL,        -- disputed | audit | manual
+    classifier_version TEXT,
+    rules_version      TEXT,
+    threshold_version  TEXT,
+    created_at         REAL NOT NULL,
+    created_by         TEXT
+);
+
+CREATE INDEX IF NOT EXISTS labels_ad ON labels(ad_id, created_at);
+CREATE INDEX IF NOT EXISTS labels_source ON labels(source, created_at);
 """
+
+# Колонки, добавленные после первого запуска. SQLite не умеет
+# `ADD COLUMN IF NOT EXISTS`, поэтому проверяем PRAGMA table_info.
+ADDED_COLUMNS = {
+    "ads": {
+        "group_key": "TEXT",
+        "group_name": "TEXT",
+        "intent": "TEXT",
+        "decision": "TEXT",
+        "decision_reason": "TEXT",
+        "confidence_raw": "REAL",
+        "confidence_calibrated": "REAL",
+        "classifier_version": "TEXT",
+        "rules_version": "TEXT",
+        "threshold_version": "TEXT",
+        "attributes_json": "TEXT",
+        "classified_at": "REAL",
+        "last_detail_at": "REAL",
+        "price_outlier": "INTEGER NOT NULL DEFAULT 0",
+        "price_z": "REAL",
+        "in_stats": "INTEGER NOT NULL DEFAULT 1",
+        "exit_kind": "TEXT",
+        "closed_at": "REAL",
+        "life_id": "TEXT",
+        "relist_count": "INTEGER NOT NULL DEFAULT 0",
+        "days_on_market": "REAL",
+        "sale_price_estimate": "INTEGER",
+    },
+}
+
+
+def _migrate(connection: sqlite3.Connection) -> None:
+    for table, columns in ADDED_COLUMNS.items():
+        present = {row[1] for row in connection.execute(f"PRAGMA table_info({table})")}
+        for name, definition in columns.items():
+            if name not in present:
+                connection.execute(f"ALTER TABLE {table} ADD COLUMN {name} {definition}")
 
 
 def connect(path: str | Path, read_only: bool = False) -> sqlite3.Connection:
@@ -113,9 +187,10 @@ def connect(path: str | Path, read_only: bool = False) -> sqlite3.Connection:
 
 
 def init(path: str | Path) -> None:
-    """Создаёт таблицы этапа 1. Идемпотентно."""
+    """Создаёт таблицы и добавляет недостающие колонки. Идемпотентно."""
     with connect(path) as connection:
         connection.executescript(SCHEMA)
+        _migrate(connection)
 
 
 def get_meta(connection: sqlite3.Connection, key: str, default: str | None = None) -> str | None:

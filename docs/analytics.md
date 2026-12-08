@@ -163,3 +163,40 @@ journalctl -u olx-analytics -n 50 --no-pager
 `olx-backup` теперь копирует и `analytics.sqlite3` отдельным префиксом
 `analytics-*`. `olx-monitor` проверяет свежесть сбора, просмотров и
 количество ответов 403/429 за час.
+
+## Классификация, очередь и остальные категории (этап 3)
+
+Код: `analytics/classify.py`, `analytics/aggregate.py`, `analytics/review.py`.
+
+Что добавлено:
+
+- **Правила v1 для 9 групп**: `gpu`, `cpu`, `mb`, `ram`, `storage`, `psu`,
+  `case`, `monitor`, `cooling` (поиск `q-кулер`, т. к. отдельной рубрики на
+  OLX KZ нет). Отсекаются «куплю», услуги/ремонт, «на запчасти», расходники;
+  лоты и конфликты групп уходят в `disputed`.
+- **Версии в каждом решении**: `classifier_version`, `rules_version`,
+  `threshold_version`, `confidence_raw`, `confidence_calibrated`. Стартовые
+  пороги `0.75 / 0.45` — временные, до калибровки на 200–300 метках.
+- **Аудит и очередь админа**: `review_queue` + `labels`. В очередь попадают
+  `disputed`, пограничные ценовые аномалии и детерминированный аудит `1.5%`
+  `accepted`/`rejected` (`source='audit'`).
+- **Ценовые выбросы**: робастный метод `медиана ± k·MAD` (`k = 3.5`) по группе
+  (с fallback на категорию при малой выборке); в статистику идут только
+  `fixed` KZT > 1000 без обмена. Явные выбросы остаются в базе с
+  `price_outlier=1, in_stats=0`.
+- **Жизненный цикл**: плановое обновление старых активных карточек
+  (`collector.refresh_per_run`), определение `exit_kind` (`sold_proxy`,
+  `expired`, `deleted`) по `valid_to_time`, оценка `sale_price_estimate` и
+  склейка перевыкладок в `life_id` (окно 30 дней).
+
+Команды:
+
+```bash
+.venv/bin/python -m analytics.collector --reclassify
+.venv/bin/python -m analytics.review list
+.venv/bin/python -m analytics.review show <ad_id>
+.venv/bin/python -m analytics.review accept <ad_id> --group gpu/rtx3060/12gb
+.venv/bin/python -m analytics.review reject <ad_id> --tag "не тот товар"
+.venv/bin/python -m analytics.review stats
+```
+

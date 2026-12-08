@@ -1,3 +1,14 @@
 """Аналитический контур OLX: отдельный сервис, база и общий бюджет запросов."""
 
-__all__ = ["config", "db", "budget", "pageviews", "listing", "store", "collector"]
+__all__ = [
+    "config",
+    "db",
+    "budget",
+    "pageviews",
+    "listing",
+    "store",
+    "classify",
+    "aggregate",
+    "review",
+    "collector",
+]

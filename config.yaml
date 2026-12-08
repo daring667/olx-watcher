@@ -333,7 +333,28 @@ analytics:
   budget:
     per_minute: 20
     burst: 5
-  # Просмотры — публичный GraphQL OLX, снимаем пачками по 100.
+  # Временные пороги до калибровки на 200–300 метках админа.
+  classifier:
+    accept: 0.75
+    reject: 0.45
+    threshold_version: "start-1"
+  # Случайный аудит 1–2% accepted/rejected (для review_queue).
+  audit:
+    ratio: 0.015
+  # Аномальные цены: медиана ± k·MAD по группе. Выбросы остаются в базе,
+  # но не идут в агрегаты (in_stats=0); в очередь — только пограничная зона.
+  outliers:
+    k: 3.5
+    borderline_ratio: 0.7
+    min_group_size: 8
+    window_days: 45
+    min_price_kzt: 1000
+  # Жизненный цикл: склейка перевыкладок и оценка снятия раньше срока.
+  lifecycle:
+    relist_window_days: 30
+    title_similarity: 0.7
+    expired_window_days: 2
+  # Просмотры — публичный GraphQL OLX, снимаем пачками по 50.
   pageviews:
     enabled: true
     batch_size: 50
@@ -343,12 +364,44 @@ analytics:
     max_pages: 3
     known_streak: 25
     max_details_per_run: 100
+    refresh_per_run: 5
     new_every_seconds: 600
     views_max_per_run: 2000
-  # Пока только видеокарты по всему Казахстану. Остальные категории
-  # добавляются своими search_url без изменения кода.
+  # Все 9 категорий комплектующих ПК по всему Казахстану.
   categories:
     - id: "gpu"
       name: "Видеокарты"
       enabled: true
       search_url: "https://www.olx.kz/elektronika/kompyutery-i-komplektuyuschie/komplektuyuschie-i-aksesuary/videokarty/"
+    - id: "cpu"
+      name: "Процессоры"
+      enabled: true
+      search_url: "https://www.olx.kz/elektronika/kompyutery-i-komplektuyuschie/komplektuyuschie-i-aksesuary/protsessory/"
+    - id: "mb"
+      name: "Материнские платы"
+      enabled: true
+      search_url: "https://www.olx.kz/elektronika/kompyutery-i-komplektuyuschie/komplektuyuschie-i-aksesuary/materinskie-platy/"
+    - id: "ram"
+      name: "Оперативная память"
+      enabled: true
+      search_url: "https://www.olx.kz/elektronika/kompyutery-i-komplektuyuschie/komplektuyuschie-i-aksesuary/moduli-pamyati/"
+    - id: "storage"
+      name: "Накопители SSD/HDD"
+      enabled: true
+      search_url: "https://www.olx.kz/elektronika/kompyutery-i-komplektuyuschie/komplektuyuschie-i-aksesuary/zhestkie-diski/"
+    - id: "psu"
+      name: "Блоки питания"
+      enabled: true
+      search_url: "https://www.olx.kz/elektronika/kompyutery-i-komplektuyuschie/komplektuyuschie-i-aksesuary/bloki-pitaniya/"
+    - id: "case"
+      name: "Корпуса"
+      enabled: true
+      search_url: "https://www.olx.kz/elektronika/kompyutery-i-komplektuyuschie/komplektuyuschie-i-aksesuary/korpusa/"
+    - id: "monitor"
+      name: "Мониторы"
+      enabled: true
+      search_url: "https://www.olx.kz/elektronika/kompyutery-i-komplektuyuschie/monitory/"
+    - id: "cooling"
+      name: "Охлаждение"
+      enabled: true
+      search_url: "https://www.olx.kz/elektronika/kompyutery-i-komplektuyuschie/komplektuyuschie-i-aksesuary/q-кулер/"

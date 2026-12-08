@@ -1,25 +1,31 @@
-"""Запись карточек, цены и просмотров в аналитическую SQLite.
-
-Слой намеренно тонкий: разбирает ответ `/api/v1/offers/{id}/`, кладёт
-сырой JSON и вычисляет производные поля. Никакой классификации здесь нет —
-она появится отдельным этапом и сможет переиграть уже собранные данные.
-"""
+"""Запись карточек, цены, просмотров, классификации и очереди в SQLite."""
 from __future__ import annotations
 
 import json
 import sqlite3
 import time
+from datetime import datetime
 from pathlib import Path
 
 from . import db
+
+
+def parse_iso_ts(value: str | None) -> float | None:
+    """Переводит ISO-дату OLX (`2026-12-26T23:47:50+05:00`) в epoch seconds."""
+    if not value or not isinstance(value, str):
+        return None
+    try:
+        return datetime.fromisoformat(value).timestamp()
+    except ValueError:
+        return None
 
 
 def price_fields(ad: dict) -> tuple[int | None, str | None, str]:
     """Возвращает (цена, валюта, тип цены).
 
     В API цена лежит не в верхнем уровне, а в params[key=price].value.
-    `arranged`/`budget` — «договорная» и рассрочка; такие цены не идут в
-    медианы, но объявление остаётся в базе.
+    `budget` — «договорная» без твёрдой цены; `arranged`/`negotiable` —
+    цена указана, но возможен торг.
     """
     params = {item.get("key"): item.get("value") for item in ad.get("params") or []}
     value = params.get("price")
@@ -37,8 +43,6 @@ def price_fields(ad: dict) -> tuple[int | None, str | None, str]:
         return amount, currency, "foreign"
     if value.get("budget"):
         return amount, currency, "budget"
-    # «Торг возможен» — это всё ещё конкретная цена, она годится для медиан.
-    # «Договорная» (budget) — нет: там числа нет вовсе.
     if value.get("arranged") or value.get("negotiable"):
         return amount, currency, "negotiable"
     return amount, currency, "fixed"
@@ -104,8 +108,8 @@ class Store:
                 ad_id, url, title, description, subcategory, category_id,
                 price, currency, price_kind, region, city, district,
                 seller_id, seller_name, business, created_at, last_refresh_at,
-                valid_to, status, first_seen, last_seen, raw_json
-            ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                valid_to, status, first_seen, last_seen, last_detail_at, raw_json
+            ) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(ad_id) DO UPDATE SET
                 url = excluded.url,
                 title = excluded.title,
@@ -126,6 +130,7 @@ class Store:
                 valid_to = excluded.valid_to,
                 status = excluded.status,
                 last_seen = excluded.last_seen,
+                last_detail_at = excluded.last_detail_at,
                 raw_json = excluded.raw_json
             """,
             (
@@ -134,7 +139,7 @@ class Store:
                 price, currency, kind, _location(ad, "region"), _location(ad, "city"),
                 _location(ad, "district"), seller_id, seller_name, business,
                 ad.get("created_time"), ad.get("last_refresh_time"), ad.get("valid_to_time"),
-                ad.get("status"), stamp, stamp, json.dumps(ad, ensure_ascii=False),
+                ad.get("status"), stamp, stamp, stamp, json.dumps(ad, ensure_ascii=False),
             ),
         )
 
@@ -149,6 +154,74 @@ class Store:
             )
         self.connection.commit()
         return is_new, changed
+
+    def apply_classification(self, ad_id: str, clf, now: float | None = None) -> None:
+        """Записывает решение правил в `ads` (в `labels` попадают только ответы админа/аудита)."""
+        stamp = time.time() if now is None else now
+        row = self.connection.execute(
+            "SELECT status, price, currency, price_kind FROM ads WHERE ad_id = ?",
+            (ad_id,),
+        ).fetchone()
+        eligible = (
+            row is not None
+            and clf.decision == "accepted"
+            and clf.intent != "exchange"
+            and row["status"] == "active"
+            and row["price_kind"] == "fixed"
+            and row["currency"] == "KZT"
+            and row["price"] is not None
+            and row["price"] > 0
+        )
+        self.connection.execute(
+            """
+            UPDATE ads SET
+                group_key = ?, group_name = ?, intent = ?, decision = ?,
+                decision_reason = ?, confidence_raw = ?, confidence_calibrated = ?,
+                classifier_version = ?, rules_version = ?, threshold_version = ?,
+                attributes_json = ?, classified_at = ?,
+                in_stats = CASE WHEN ? THEN in_stats ELSE 0 END
+            WHERE ad_id = ?
+            """,
+            (
+                clf.group_key, clf.group_name, clf.intent, clf.decision,
+                clf.reason, clf.confidence, clf.confidence,
+                clf.classifier_version, clf.rules_version, clf.threshold_version,
+                json.dumps(clf.attributes, ensure_ascii=False), stamp,
+                1 if eligible else 0,
+                ad_id,
+            ),
+        )
+        self.connection.commit()
+
+    def enqueue_review(
+        self,
+        ad_id: str,
+        *,
+        source: str,
+        reason: str,
+        priority: int = 0,
+        is_audit: int = 0,
+        now: float | None = None,
+        skip_if_labeled: bool = True,
+    ) -> bool:
+        """Ставит объявление в очередь проверки (не более одной открытой задачи на ad_id)."""
+        if skip_if_labeled:
+            labeled = self.connection.execute(
+                "SELECT 1 FROM labels WHERE ad_id = ? LIMIT 1", (ad_id,)
+            ).fetchone()
+            if labeled is not None:
+                return False
+        stamp = time.time() if now is None else now
+        cursor = self.connection.execute(
+            """
+            INSERT INTO review_queue(ad_id, source, reason, priority, is_audit, status, created_at)
+            VALUES(?, ?, ?, ?, ?, 'open', ?)
+            ON CONFLICT(ad_id) WHERE status = 'open' DO NOTHING
+            """,
+            (ad_id, source, reason, priority, is_audit, stamp),
+        )
+        self.connection.commit()
+        return cursor.rowcount > 0
 
     def record_views(self, ad_id: str, views: int | None, now: float | None = None) -> int | None:
         """Пишет снимок просмотров и считает прирост к предыдущему."""
@@ -183,11 +256,31 @@ class Store:
         ).fetchall()
         return [row["ad_id"] for row in rows]
 
+    def refresh_ad_ids(self, limit: int) -> list[str]:
+        """Активные объявления, детали которых давно не обновлялись."""
+        if limit <= 0:
+            return []
+        rows = self.connection.execute(
+            """
+            SELECT ad_id
+            FROM ads
+            WHERE status = 'active'
+            ORDER BY COALESCE(last_detail_at, first_seen, 0) ASC
+            LIMIT ?
+            """,
+            (limit,),
+        ).fetchall()
+        return [row["ad_id"] for row in rows]
+
     def counts(self) -> dict[str, int]:
         return {
             "ads": self.connection.execute("SELECT COUNT(*) FROM ads").fetchone()[0],
             "snapshots": self.connection.execute("SELECT COUNT(*) FROM ad_snapshots").fetchone()[0],
             "views": self.connection.execute("SELECT COUNT(*) FROM view_snapshots").fetchone()[0],
+            "queue_open": self.connection.execute(
+                "SELECT COUNT(*) FROM review_queue WHERE status = 'open'"
+            ).fetchone()[0],
+            "labels": self.connection.execute("SELECT COUNT(*) FROM labels").fetchone()[0],
         }
 
 

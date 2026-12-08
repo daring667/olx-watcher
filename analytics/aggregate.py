@@ -1,0 +1,418 @@
+"""Постобработка аналитики: ценовые выбросы (MAD), жизненный цикл и аудит."""
+from __future__ import annotations
+
+import hashlib
+import json
+import statistics
+import time
+from difflib import SequenceMatcher
+
+from .classify import normalize
+from .config import LifecycleConfig, OutlierConfig
+from .store import Store, parse_iso_ts
+
+
+# ----------------------------------------------------------------------
+# 1. Ценовые выбросы: медиана ± k·MAD по группе (с fallback на категорию)
+# ----------------------------------------------------------------------
+def robust_z(prices: list[int], price: int) -> float:
+    """Робастная z-оценка через MAD (1.4826 * MAD ≈ sigma).
+
+    Если больше половины цен совпадают (MAD == 0), падаем на pstdev.
+    """
+    if len(prices) < 2:
+        return 0.0
+    med = statistics.median(prices)
+    mad = statistics.median(abs(p - med) for p in prices)
+    if mad > 0:
+        return round((price - med) / (1.4826 * mad), 3)
+    stdev = statistics.pstdev(prices)
+    if stdev > 0:
+        return round((price - med) / stdev, 3)
+    return 0.0
+
+
+def recompute_outliers(
+    store: Store,
+    cfg: OutlierConfig,
+    *,
+    now: float | None = None,
+) -> dict[str, int]:
+    """Пересчитывает `price_outlier`, `price_z`, `in_stats` по активным `fixed` KZT.
+
+    Явные выбросы (|z| > k) исключаются из статистики автоматически (`in_stats=0`),
+    в очередь админа попадает только пограничная зона (0.7*k < |z| <= k).
+    """
+    stamp = time.time() if now is None else now
+    cutoff = stamp - cfg.window_days * 86400
+
+    rows = store.connection.execute(
+        """
+        SELECT ad_id, group_key, price, currency, price_kind, status,
+               decision, intent, last_seen
+        FROM ads
+        """
+    ).fetchall()
+
+    eligible: list[dict] = []
+    excluded_ids: list[str] = []
+
+    for row in rows:
+        ok = (
+            row["decision"] == "accepted"
+            and row["status"] == "active"
+            and row["price_kind"] == "fixed"
+            and row["currency"] == "KZT"
+            and row["price"] is not None
+            and row["price"] > cfg.min_price_kzt
+            and (row["intent"] or "sell") != "exchange"
+            and (row["last_seen"] or 0) >= cutoff
+            and bool(row["group_key"])
+        )
+        if ok:
+            eligible.append(dict(row))
+        else:
+            excluded_ids.append(row["ad_id"])
+
+    if excluded_ids:
+        store.connection.executemany(
+            "UPDATE ads SET in_stats = 0, price_outlier = 0, price_z = NULL WHERE ad_id = ?",
+            [(ad_id,) for ad_id in excluded_ids],
+        )
+
+    by_group: dict[str, list[int]] = {}
+    by_category: dict[str, list[int]] = {}
+    for item in eligible:
+        gk = item["group_key"]
+        cat = gk.split("/", 1)[0]
+        by_group.setdefault(gk, []).append(item["price"])
+        if not gk.endswith(("/other", "/multiple")):
+            by_category.setdefault(cat, []).append(item["price"])
+
+    stats = {
+        "eligible": len(eligible),
+        "excluded": len(excluded_ids),
+        "outliers": 0,
+        "borderline": 0,
+    }
+    borderline_min = cfg.k * cfg.borderline_ratio
+    borderline_ids: list[str] = []
+    updates: list[tuple[int, float | None, int, str]] = []
+
+    for item in eligible:
+        gk = item["group_key"]
+        cat = gk.split("/", 1)[0]
+        sample = None
+        if not gk.endswith(("/other", "/multiple")) and len(by_group.get(gk, [])) >= cfg.min_group_size:
+            sample = by_group[gk]
+        elif len(by_category.get(cat, [])) >= cfg.min_group_size:
+            sample = by_category[cat]
+
+        if sample is None:
+            updates.append((0, None, 1, item["ad_id"]))
+            continue
+
+        z = robust_z(sample, item["price"])
+        abs_z = abs(z)
+        if abs_z > cfg.k:
+            updates.append((1, z, 0, item["ad_id"]))
+            stats["outliers"] += 1
+        else:
+            updates.append((0, z, 1, item["ad_id"]))
+            if abs_z > borderline_min:
+                borderline_ids.append(item["ad_id"])
+                stats["borderline"] += 1
+
+    if updates:
+        store.connection.executemany(
+            "UPDATE ads SET price_outlier = ?, price_z = ?, in_stats = ? WHERE ad_id = ?",
+            updates,
+        )
+    store.connection.commit()
+
+    for ad_id in borderline_ids:
+        store.enqueue_review(
+            ad_id,
+            source="disputed",
+            reason="price_borderline",
+            priority=5,
+            now=stamp,
+        )
+
+    return stats
+
+
+# ----------------------------------------------------------------------
+# 2. Жизненный цикл: life_id, перевыкладки, days_on_market, exit_kind
+# ----------------------------------------------------------------------
+def _ad_start_ts(row) -> float:
+    created = parse_iso_ts(row["created_at"])
+    if created is not None:
+        return created
+    return float(row["first_seen"])
+
+
+def link_life(
+    store: Store,
+    ad_id: str,
+    cfg: LifecycleConfig = LifecycleConfig(),
+) -> tuple[str, int, float]:
+    """Склеивает перевыкладки в общую `life_id` и пересчитывает `days_on_market`."""
+    cur = store.connection.execute(
+        """
+        SELECT ad_id, seller_id, group_key, title, price, price_kind,
+               created_at, first_seen, last_seen, closed_at
+        FROM ads WHERE ad_id = ?
+        """,
+        (ad_id,),
+    ).fetchone()
+    if cur is None:
+        return ad_id, 0, 0.0
+
+    cur_start = _ad_start_ts(cur)
+    life_id = ad_id
+    relist_count = 0
+
+    gk = cur["group_key"]
+    seller_id = cur["seller_id"]
+    if seller_id and gk and not gk.endswith(("/other", "/multiple")):
+        cur_title = normalize(cur["title"])
+        window_start = cur_start - cfg.relist_window_days * 86400
+        candidates = store.connection.execute(
+            """
+            SELECT ad_id, title, price, price_kind, created_at, first_seen, life_id
+            FROM ads
+            WHERE seller_id = ? AND group_key = ? AND ad_id != ?
+              AND first_seen <= ?
+            ORDER BY first_seen DESC
+            """,
+            (seller_id, gk, ad_id, cur["first_seen"]),
+        ).fetchall()
+
+        for prev in candidates:
+            prev_start = _ad_start_ts(prev)
+            if prev_start < window_start or prev_start > cur_start:
+                continue
+            if cur["first_seen"] == prev["first_seen"] and ad_id < prev["ad_id"]:
+                continue
+            sim = SequenceMatcher(None, cur_title, normalize(prev["title"])).ratio()
+            if sim < cfg.title_similarity:
+                continue
+            if (
+                cur["price_kind"] == "fixed"
+                and prev["price_kind"] == "fixed"
+                and cur["price"]
+                and prev["price"]
+            ):
+                ratio = abs(cur["price"] - prev["price"]) / prev["price"]
+                if ratio > 0.25:
+                    continue
+            life_id = prev["life_id"] or prev["ad_id"]
+            break
+
+    if life_id != ad_id:
+        prior = store.connection.execute(
+            "SELECT COUNT(*) FROM ads WHERE life_id = ? AND ad_id != ? AND first_seen <= ?",
+            (life_id, ad_id, cur["first_seen"]),
+        ).fetchone()[0]
+        relist_count = max(1, int(prior))
+
+    chain_rows = store.connection.execute(
+        "SELECT created_at, first_seen FROM ads WHERE life_id = ? OR ad_id = ?",
+        (life_id, life_id),
+    ).fetchall()
+    starts = [_ad_start_ts(r) for r in chain_rows] + [cur_start]
+    chain_start = min(starts)
+    end_ts = float(cur["closed_at"] or cur["last_seen"] or cur_start)
+    days = round(max(0.0, (end_ts - chain_start) / 86400.0), 2)
+
+    store.connection.execute(
+        "UPDATE ads SET life_id = ?, relist_count = ?, days_on_market = ? WHERE ad_id = ?",
+        (life_id, relist_count, days, ad_id),
+    )
+    store.connection.commit()
+    return life_id, relist_count, days
+
+
+def update_status_lifecycle(
+    store: Store,
+    ad_id: str,
+    cfg: LifecycleConfig = LifecycleConfig(),
+    *,
+    now: float | None = None,
+) -> dict[str, object]:
+    """Обновляет `exit_kind`, `closed_at`, `sale_price_estimate`, `days_on_market`."""
+    stamp = time.time() if now is None else now
+    row = store.connection.execute(
+        """
+        SELECT ad_id, status, valid_to, price, price_kind, currency,
+               created_at, first_seen, last_seen, closed_at, life_id
+        FROM ads WHERE ad_id = ?
+        """,
+        (ad_id,),
+    ).fetchone()
+    if row is None:
+        return {}
+
+    life_id = row["life_id"] or ad_id
+    chain_rows = store.connection.execute(
+        "SELECT created_at, first_seen FROM ads WHERE life_id = ? OR ad_id = ?",
+        (life_id, life_id),
+    ).fetchall()
+    chain_start = min([_ad_start_ts(r) for r in chain_rows] + [_ad_start_ts(row)])
+
+    if row["status"] == "active":
+        end_ts = float(row["last_seen"] or stamp)
+        days = round(max(0.0, (end_ts - chain_start) / 86400.0), 2)
+        store.connection.execute(
+            """
+            UPDATE ads SET exit_kind = NULL, closed_at = NULL,
+                           sale_price_estimate = NULL, days_on_market = ?
+            WHERE ad_id = ?
+            """,
+            (days, ad_id),
+        )
+        store.connection.commit()
+        return {"exit_kind": None, "days_on_market": days, "sale_price_estimate": None}
+
+    closed_ts = float(row["closed_at"] or stamp)
+    valid_to_ts = parse_iso_ts(row["valid_to"])
+    expired_window = cfg.expired_window_days * 86400
+
+    if valid_to_ts is not None:
+        if closed_ts < valid_to_ts - expired_window:
+            exit_kind = "sold_proxy"
+        elif abs(closed_ts - valid_to_ts) <= expired_window or closed_ts >= valid_to_ts:
+            exit_kind = "expired"
+        else:
+            exit_kind = "deleted"
+    elif row["status"] in ("removed", "inactive", "deleted"):
+        exit_kind = "deleted"
+    else:
+        exit_kind = "unknown"
+
+    sale_price_estimate = None
+    if exit_kind == "sold_proxy":
+        snap = store.connection.execute(
+            """
+            SELECT price FROM ad_snapshots
+            WHERE ad_id = ? AND price_kind = 'fixed' AND currency = 'KZT' AND price > 0
+            ORDER BY ts DESC LIMIT 1
+            """,
+            (ad_id,),
+        ).fetchone()
+        if snap is not None:
+            sale_price_estimate = snap["price"]
+        elif row["price_kind"] == "fixed" and row["currency"] == "KZT" and (row["price"] or 0) > 0:
+            sale_price_estimate = row["price"]
+
+    days = round(max(0.0, (closed_ts - chain_start) / 86400.0), 2)
+    store.connection.execute(
+        """
+        UPDATE ads SET exit_kind = ?, closed_at = ?, sale_price_estimate = ?,
+                       days_on_market = ?, in_stats = 0
+        WHERE ad_id = ?
+        """,
+        (exit_kind, closed_ts, sale_price_estimate, days, ad_id),
+    )
+    store.connection.commit()
+    return {
+        "exit_kind": exit_kind,
+        "days_on_market": days,
+        "sale_price_estimate": sale_price_estimate,
+    }
+
+
+def mark_gone(
+    store: Store,
+    ad_id: str,
+    cfg: LifecycleConfig = LifecycleConfig(),
+    *,
+    now: float | None = None,
+) -> dict[str, object]:
+    """Отмечает объявление, вернувшее 404/410 при обновлении."""
+    stamp = time.time() if now is None else now
+    row = store.connection.execute(
+        "SELECT price, currency, price_kind, status FROM ads WHERE ad_id = ?",
+        (ad_id,),
+    ).fetchone()
+    if row is None:
+        return {}
+    if row["status"] != "removed":
+        store.connection.execute(
+            "UPDATE ads SET status = 'removed', last_seen = ?, last_detail_at = ? WHERE ad_id = ?",
+            (stamp, stamp, ad_id),
+        )
+        store.connection.execute(
+            "INSERT INTO ad_snapshots(ad_id, ts, price, currency, price_kind, status, note) "
+            "VALUES(?, ?, ?, ?, ?, 'removed', 'gone')",
+            (ad_id, stamp, row["price"], row["currency"], row["price_kind"]),
+        )
+        store.connection.commit()
+    return update_status_lifecycle(store, ad_id, cfg, now=stamp)
+
+
+# ----------------------------------------------------------------------
+# 3. Аудит качества: детерминированная выборка и расчёт метрик
+# ----------------------------------------------------------------------
+def should_audit(ad_id: str, ratio: float, now: float | None = None) -> bool:
+    """Воспроизводимая выборка 1–2% accepted/rejected по хешу (ad_id + день)."""
+    if ratio <= 0:
+        return False
+    if ratio >= 1:
+        return True
+    day = int((time.time() if now is None else now) // 86400)
+    digest = hashlib.blake2b(f"{ad_id}:{day}".encode("utf-8"), digest_size=8).digest()
+    fraction = int.from_bytes(digest, "big") / (1 << 64)
+    return fraction < ratio
+
+
+def audit_metrics(connection) -> dict[str, object]:
+    """Считает precision accepted, долю ложных rejected и размер очереди."""
+    rows = connection.execute(
+        "SELECT decision, source, features_json FROM labels"
+    ).fetchall()
+
+    accepted_total = 0
+    accepted_confirmed = 0
+    rejected_total = 0
+    false_rejected = 0
+    disputed_total = 0
+
+    for row in rows:
+        src = row["source"]
+        if src == "disputed":
+            disputed_total += 1
+            continue
+        if src != "audit":
+            continue
+        try:
+            features = json.loads(row["features_json"] or "{}")
+        except ValueError:
+            features = {}
+        orig = features.get("classifier_decision")
+        if orig == "accepted":
+            accepted_total += 1
+            if row["decision"] == "accepted":
+                accepted_confirmed += 1
+        elif orig == "rejected":
+            rejected_total += 1
+            if row["decision"] == "accepted":
+                false_rejected += 1
+
+    queue_rows = connection.execute(
+        "SELECT source, COUNT(*) c FROM review_queue WHERE status = 'open' GROUP BY source"
+    ).fetchall()
+    open_by_source = {r["source"]: r["c"] for r in queue_rows}
+
+    return {
+        "open_total": sum(open_by_source.values()),
+        "open_disputed": open_by_source.get("disputed", 0),
+        "open_audit": open_by_source.get("audit", 0),
+        "labels_total": len(rows),
+        "disputed_resolved": disputed_total,
+        "audit_accepted_total": accepted_total,
+        "precision_accepted": round(accepted_confirmed / accepted_total, 4) if accepted_total else None,
+        "audit_rejected_total": rejected_total,
+        "false_rejected_rate": round(false_rejected / rejected_total, 4) if rejected_total else None,
+    }

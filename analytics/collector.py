@@ -1,12 +1,9 @@
-"""Сборщик истории OLX: поток новинок и снимки просмотров.
-
-Этап 2 намеренно не классифицирует объявления. Он копит сырые карточки,
-цену и просмотры, чтобы к моменту появления правил и интерфейсов уже была
-история, которую нельзя восстановить задним числом.
+"""Сборщик истории OLX: поток новинок, обновление карточек, классификация и просмотры.
 
 Запуск вручную:
     .venv/bin/python -m analytics.collector --once
     .venv/bin/python -m analytics.collector --once --views
+    .venv/bin/python -m analytics.collector --reclassify
     .venv/bin/python -m analytics.collector --loop
 """
 from __future__ import annotations
@@ -19,17 +16,23 @@ from curl_cffi import requests as impersonated
 
 from olx_watcher import olx_session, page_url
 
-from . import budget, config, pageviews
+from . import aggregate, budget, classify, config, pageviews
 from .listing import extract_refs
-from .store import Store
+from .store import Store, subcategory
 
 log = logging.getLogger("analytics.collector")
 
 API_OFFER = "https://www.olx.kz/api/v1/offers/{ad_id}/"
+GONE = object()
 
 
-def _fetch_offer(session: impersonated.Session, ad_id: str, cfg: config.AnalyticsConfig) -> dict | None:
-    """Карточка объявления: цена, параметры, продавец, срок жизни."""
+def _fetch_offer(
+    session: impersonated.Session, ad_id: str, cfg: config.AnalyticsConfig
+) -> dict | object | None:
+    """Карточка объявления: цена, параметры, продавец, срок жизни.
+
+    Возвращает dict при успехе, GONE на 404/410 и None при прочих ошибках.
+    """
     budget.acquire(
         "analytics", "detail", db_path=cfg.db_path,
         rate_per_min=cfg.budget.per_minute, burst=cfg.budget.burst,
@@ -42,6 +45,9 @@ def _fetch_offer(session: impersonated.Session, ad_id: str, cfg: config.Analytic
             "analytics", "detail", status=response.status_code, latency_ms=latency_ms,
             ok=response.status_code < 400, db_path=cfg.db_path,
         )
+        if response.status_code in (404, 410):
+            log.warning("карточка %s: HTTP %s", ad_id, response.status_code)
+            return GONE
         if response.status_code >= 400:
             if response.status_code in (403, 429):
                 budget.penalize("analytics", "detail", status=response.status_code, db_path=cfg.db_path)
@@ -91,6 +97,39 @@ def _fetch_page(
         return None
 
 
+def process_ad_record(
+    store: Store,
+    cfg: config.AnalyticsConfig,
+    ad: dict,
+    *,
+    now: float | None = None,
+) -> str:
+    """Классифицирует объявление, склеивает life_id, обновляет lifecycle и очередь."""
+    ad_id = str(ad["id"])
+    clf = classify.classify(
+        ad.get("title"),
+        ad.get("description"),
+        subcategory(ad),
+        accept=cfg.classifier.accept,
+        reject=cfg.classifier.reject,
+        threshold_version=cfg.classifier.threshold_version,
+    )
+    store.apply_classification(ad_id, clf, now=now)
+    aggregate.link_life(store, ad_id, cfg.lifecycle)
+    aggregate.update_status_lifecycle(store, ad_id, cfg.lifecycle, now=now)
+
+    if clf.decision == "disputed":
+        priority = 1 if clf.reason in ("multiple_items", "lot") else 3
+        store.enqueue_review(
+            ad_id, source="disputed", reason=clf.reason, priority=priority, is_audit=0, now=now,
+        )
+    elif clf.decision in ("accepted", "rejected") and aggregate.should_audit(ad_id, cfg.audit.ratio, now=now):
+        store.enqueue_review(
+            ad_id, source="audit", reason=f"audit:{clf.decision}", priority=10, is_audit=1, now=now,
+        )
+    return clf.decision
+
+
 def collect_new(
     store: Store,
     cfg: config.AnalyticsConfig,
@@ -103,7 +142,10 @@ def collect_new(
     а не 25: новые объявления идут первыми, старые быстро дают серию известных.
     """
     known = store.known_ids()
-    stats = {"pages": 0, "seen": 0, "new": 0, "updated": 0, "details": 0, "stopped_by": 0}
+    stats = {
+        "pages": 0, "seen": 0, "new": 0, "updated": 0,
+        "details": 0, "stopped_by": 0, "accepted": 0, "disputed": 0, "rejected": 0,
+    }
     streak = 0
     new_ids: list[str] = []
 
@@ -133,7 +175,7 @@ def collect_new(
         if stats["details"] >= cfg.collector.max_details_per_run:
             break
         ad = _fetch_offer(session, ad_id, cfg)
-        if not ad:
+        if not isinstance(ad, dict):
             continue
         is_new, changed = store.upsert_ad(ad)
         stats["details"] += 1
@@ -141,6 +183,35 @@ def collect_new(
             stats["new"] += 1
         elif changed:
             stats["updated"] += 1
+        decision = process_ad_record(store, cfg, ad)
+        stats[decision] = stats.get(decision, 0) + 1
+    return stats
+
+
+def collect_refresh(
+    store: Store,
+    cfg: config.AnalyticsConfig,
+    session: impersonated.Session,
+) -> dict[str, int]:
+    """Плановое обновление самых давних активных карточек: цена и снятие."""
+    ids = store.refresh_ad_ids(cfg.collector.refresh_per_run)
+    stats = {"checked": 0, "changed": 0, "gone": 0}
+    for ad_id in ids:
+        ad = _fetch_offer(session, ad_id, cfg)
+        if ad is GONE:
+            aggregate.mark_gone(store, ad_id, cfg.lifecycle)
+            stats["checked"] += 1
+            stats["gone"] += 1
+            continue
+        if not isinstance(ad, dict):
+            continue
+        stats["checked"] += 1
+        _, changed = store.upsert_ad(ad)
+        if changed:
+            stats["changed"] += 1
+            process_ad_record(store, cfg, ad)
+        else:
+            aggregate.update_status_lifecycle(store, ad_id, cfg.lifecycle)
     return stats
 
 
@@ -166,14 +237,50 @@ def collect_views(
     updated = 0
     for ad_id, views in result.views.items():
         if views is None:
-            # Объявление удалено или статистика недоступна — пустой снимок
-            # только испортит прирост, поэтому не пишем.
             continue
         store.record_views(ad_id, views)
         updated += 1
     if result.errors:
         log.warning("просмотры: %s", "; ".join(result.errors[:3]))
     return {"ads": len(ids), "updated": updated}
+
+
+def reclassify_all(store: Store, cfg: config.AnalyticsConfig) -> dict[str, int]:
+    """Пересчитывает классификацию, life_id и выбросы по уже собранной базе."""
+    rows = store.connection.execute(
+        """
+        SELECT ad_id, title, description, subcategory, status, valid_to
+        FROM ads ORDER BY first_seen ASC
+        """
+    ).fetchall()
+    counts = {"total": len(rows), "accepted": 0, "disputed": 0, "rejected": 0}
+    for row in rows:
+        ad_id = row["ad_id"]
+        clf = classify.classify(
+            row["title"],
+            row["description"],
+            row["subcategory"],
+            accept=cfg.classifier.accept,
+            reject=cfg.classifier.reject,
+            threshold_version=cfg.classifier.threshold_version,
+        )
+        store.apply_classification(ad_id, clf)
+        aggregate.link_life(store, ad_id, cfg.lifecycle)
+        aggregate.update_status_lifecycle(store, ad_id, cfg.lifecycle)
+        if clf.decision == "disputed":
+            priority = 1 if clf.reason in ("multiple_items", "lot") else 3
+            store.enqueue_review(
+                ad_id, source="disputed", reason=clf.reason, priority=priority, is_audit=0,
+            )
+        elif clf.decision in ("accepted", "rejected") and aggregate.should_audit(ad_id, cfg.audit.ratio):
+            store.enqueue_review(
+                ad_id, source="audit", reason=f"audit:{clf.decision}", priority=10, is_audit=1,
+            )
+        counts[clf.decision] = counts.get(clf.decision, 0) + 1
+    outliers = aggregate.recompute_outliers(store, cfg.outliers)
+    counts["outliers"] = outliers["outliers"]
+    counts["borderline"] = outliers["borderline"]
+    return counts
 
 
 def run_once(cfg: config.AnalyticsConfig, with_views: bool = True) -> dict[str, dict[str, int]]:
@@ -187,6 +294,9 @@ def run_once(cfg: config.AnalyticsConfig, with_views: bool = True) -> dict[str, 
             if not category.enabled:
                 continue
             report[category.id] = collect_new(store, cfg, category, session)
+        if cfg.collector.refresh_per_run > 0:
+            report["refresh"] = collect_refresh(store, cfg, session)
+        report["outliers"] = aggregate.recompute_outliers(store, cfg.outliers)
         if with_views:
             report["views"] = collect_views(store, cfg, session)
         report["total"] = store.counts()
@@ -199,6 +309,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--loop", action="store_true", help="работать постоянно")
     parser.add_argument("--views", action="store_true", help="только просмотры")
     parser.add_argument("--no-views", action="store_true", help="без просмотров")
+    parser.add_argument("--reclassify", action="store_true", help="пересчитать классификацию и выбросы по базе")
     args = parser.parse_args(argv)
 
     logging.basicConfig(
@@ -206,6 +317,11 @@ def main(argv: list[str] | None = None) -> int:
         format="%(asctime)s %(levelname)s %(name)s: %(message)s",
     )
     cfg = config.load()
+    if args.reclassify:
+        with Store(cfg.db_path) as store:
+            log.info("переклассификация: %s", reclassify_all(store, cfg))
+        return 0
+
     if not cfg.enabled:
         log.error("analytics.enabled=false: включите контур в config.yaml")
         return 2
