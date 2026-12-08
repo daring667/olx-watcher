@@ -165,7 +165,7 @@ class Store:
         """Записывает решение правил в `ads` (в `labels` попадают только ответы админа/аудита)."""
         stamp = time.time() if now is None else now
         row = self.connection.execute(
-            "SELECT status, price, currency, price_kind FROM ads WHERE ad_id = ?",
+            "SELECT status, price, currency, price_kind, stats_override FROM ads WHERE ad_id = ?",
             (ad_id,),
         ).fetchone()
         eligible = (
@@ -178,6 +178,17 @@ class Store:
             and row["price"] is not None
             and row["price"] > 0
         )
+        forced_in = (
+            row is not None
+            and row["stats_override"] == 1
+            and clf.decision == "accepted"
+            and clf.intent != "exchange"
+            and row["status"] == "active"
+            and row["price"] is not None
+            and row["price"] > 0
+            and row["currency"] in (None, "KZT")
+        )
+        in_stats_on = bool(forced_in or (eligible and row["stats_override"] != 0))
         self.connection.execute(
             """
             UPDATE ads SET
@@ -193,7 +204,7 @@ class Store:
                 clf.reason, clf.confidence, clf.confidence,
                 clf.classifier_version, clf.rules_version, clf.threshold_version,
                 json.dumps(clf.attributes, ensure_ascii=False), stamp,
-                1 if eligible else 0,
+                1 if in_stats_on else 0,
                 ad_id,
             ),
         )

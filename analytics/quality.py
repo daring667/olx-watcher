@@ -120,7 +120,7 @@ def scan(store: Store) -> dict[str, dict]:
             found["exchange_in_stats"].append(ad_id)
 
     return {
-        name: {"count": len(ids), "examples": ids[:5]}
+        name: {"count": len(ids), "examples": ids[:5], "ids": ids}
         for name, ids in found.items()
     }
 

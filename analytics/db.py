@@ -210,6 +210,7 @@ ADDED_COLUMNS = {
         "intent": "TEXT",
         "decision": "TEXT",
         "decision_reason": "TEXT",
+        "stats_override": "INTEGER",
         "model_group": "TEXT",
         "model_confidence": "REAL",
         "model_at": "REAL",

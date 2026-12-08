@@ -182,6 +182,8 @@ a{color:#2a78d6}.card{background:#fff;border:1px solid #e4e3df;border-radius:14p
 table{width:100%;border-collapse:collapse}th,td{padding:8px;border-bottom:1px solid #eee;text-align:left}
 td.num,th.num{text-align:right}button{font:inherit;font-weight:600;border:0;border-radius:9px;padding:8px 16px;background:#2a78d6;color:#fff;cursor:pointer}
 .muted{color:#888}.empty{padding:32px;text-align:center;color:#888}
+a.tilelink{text-decoration:none;color:inherit;display:block}
+a.tilelink .card{height:100%;box-sizing:border-box}
 """
 
 LOGIN_PAGE = """<!doctype html><html lang=ru><meta charset=utf-8><meta name=viewport content='width=device-width,initial-scale=1'>
@@ -278,6 +280,8 @@ def _overview_data(cat: str, period_key: str, region: str = "", query: str = "")
             "new": sum(r["new_n"] for r in series),
             "closed": sum(r["closed_n"] for r in series),
             "sold_proxy": sum(r["sold_proxy_n"] for r in series),
+            "excluded": con.execute("SELECT COUNT(*) FROM ads WHERE in_stats=0").fetchone()[0]
+            if con.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='ads'").fetchone() else 0,
         }
         return {"ready": True, "series": series, "groups": groups, "regions": regions,
                 "region_names": region_names, "region": region, "totals": totals}
@@ -350,18 +354,70 @@ def overview():
 <form method=post action=/logout style="text-align:right"><button>Выйти</button></form>
 <h1>📈 {escape(name)}</h1>
 <div class=grid>
-<div class='card tile'><div class=v>{totals['active']}</div><div class=l>Активных объявлений</div></div>
-<div class='card tile'><div class=v>{totals['new']}</div><div class=l>Новых за период</div></div>
-<div class='card tile'><div class=v>{totals['closed']}</div><div class=l>Снято за период</div></div>
-<div class='card tile'><div class=v>{totals['sold_proxy']}</div><div class=l>Оценка продаж (proxy)</div></div>
+<a class=tilelink href="#groups"><div class='card tile'><div class=v>{totals['active']}</div><div class=l>Активных объявлений</div></div></a>
+<a class=tilelink href="#groups"><div class='card tile'><div class=v>{totals['new']}</div><div class=l>Новых за период</div></div></a>
+<a class=tilelink href="#groups"><div class='card tile'><div class=v>{totals['closed']}</div><div class=l>Снято за период</div></div></a>
+<a class=tilelink href="/excluded"><div class='card tile'><div class=v>{totals.get('excluded', 0)}</div><div class=l>Исключено из статистики (подробнее)</div></div></a>
 </div>
 <div class=chips>{chips}</div><div class=chips>{period_chips}</div><div class=chips>{region_chips}</div>
 <form method=get style="margin:8px 0"><input type=hidden name=cat value="{escape(cat, quote=True)}"><input type=hidden name=period value="{escape(period, quote=True)}"><input type=hidden name=region value="{escape(region, quote=True)}"><input name=q value="{escape(query, quote=True)}" placeholder="группа: rtx3060…"> <button>Найти группу</button></form>
 <div class=card><h3>Медианная цена, ₸</h3>{f'<svg viewBox="0 0 720 160" width="100%"><polyline points="{median_line}" fill=none stroke="#2a78d6" stroke-width=2/></svg>' if median_line else '<p class=muted>Нет данных</p>'}</div>
 <div class=card><h3>Активных объявлений</h3>{f'<svg viewBox="0 0 720 160" width="100%"><polyline points="{active_line}" fill=none stroke="#2a78d6" stroke-width=2/></svg>' if active_line else '<p class=muted>Нет данных</p>'}</div>
-<div class=card><h3>Группы</h3><table><tr><th>Группа</th><th class=num>Активных</th><th class=num>Медиана, ₸</th><th class=num>Средняя, ₸</th></tr>{group_rows or '<tr><td colspan=4 class=muted>Пока пусто</td></tr>'}</table></div>
+<div class=card id=groups><h3>Группы</h3><table><tr><th>Группа</th><th class=num>Активных</th><th class=num>Медиана, ₸</th><th class=num>Средняя, ₸</th></tr>{group_rows or '<tr><td colspan=4 class=muted>Пока пусто</td></tr>'}</table></div>
 <div class=card><h3>Регионы</h3><table><tr><th>Регион</th><th class=num>Активных</th><th class=num>Медиана, ₸</th></tr>{region_rows or '<tr><td colspan=3 class=muted>Пока пусто</td></tr>'}</table></div>
 <p class=muted>Только агрегаты рынка. «Оценка продаж» — прокси по раннему снятию, не факт сделки.</p>
+</main></html>"""
+    return body
+
+
+@app.get("/excluded")
+def excluded_page():
+    """Только агрегаты: сколько и почему исключено из статистики (без карточек объявлений)."""
+    _require_access()
+    labels = {
+        "budget": "Договорная цена", "negotiable": "Торг (цена договорная)",
+        "exchange": "Обмен", "foreign": "Валюта не KZT", "free": "Бесплатно / 0",
+        "symbolic": "Символическая цена", "outlier": "Выброс MAD",
+        "unknown_price": "Нет цены", "not_accepted": "Не принято классификатором",
+        "other": "Прочее",
+    }
+    case_sql = """
+    CASE
+      WHEN intent='exchange' THEN 'exchange'
+      WHEN currency IS NOT NULL AND currency!='KZT' THEN 'foreign'
+      WHEN price IS NULL THEN 'unknown_price'
+      WHEN price<=0 THEN 'free'
+      WHEN price<=1000 THEN 'symbolic'
+      WHEN price_kind='budget' THEN 'budget'
+      WHEN price_outlier=1 THEN 'outlier'
+      WHEN price_kind='negotiable' THEN 'negotiable'
+      WHEN decision IS NULL OR decision!='accepted' THEN 'not_accepted'
+      ELSE 'other' END
+    """
+
+    def loader() -> list[dict]:
+        con = _analytics_conn()
+        if con is None:
+            return []
+        try:
+            return [dict(r) for r in con.execute(
+                f"SELECT {case_sql} AS reason, COUNT(*) c FROM ads WHERE in_stats=0 GROUP BY reason ORDER BY c DESC"
+            ).fetchall()]
+        finally:
+            con.close()
+
+    rows = _cached("excluded", loader)
+    total = sum(r["c"] for r in rows)
+    lines = "".join(
+        f"<tr><td>{escape(labels.get(r['reason'], r['reason']))}</td><td class=num>{r['c']}</td>"
+        f"<td class=num>{(r['c'] / total * 100):.1f}%</td></tr>" for r in rows
+    ) or "<tr><td colspan=3 class=muted>Пока пусто</td></tr>"
+    body = f"""<!doctype html><html lang=ru><meta charset=utf-8><meta name=viewport content='width=device-width,initial-scale=1'>
+<title>Исключено из статистики · Аналитика OLX</title><style>{CSS}</style><main>
+<p><a href="/">← Рынок</a></p><h1>🚫 Исключено из статистики</h1>
+<p class=muted>Всего: {total}. В медианы и средние попадают только принятые объявления
+с твёрдой ценой в тенге. Карточки остаются в базе аналитики и видны администратору.</p>
+<div class=card><table><tr><th>Причина</th><th class=num>Объявлений</th><th class=num>Доля</th></tr>{lines}</table></div>
 </main></html>"""
     return body
 

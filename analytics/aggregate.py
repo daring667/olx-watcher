@@ -54,7 +54,7 @@ def recompute_outliers(
     rows = store.connection.execute(
         """
         SELECT ad_id, group_key, price, currency, price_kind, status,
-               decision, intent, last_seen
+               decision, intent, last_seen, stats_override
         FROM ads
         """
     ).fetchall()
@@ -63,6 +63,10 @@ def recompute_outliers(
     excluded_ids: list[str] = []
 
     for row in rows:
+        override = row["stats_override"]
+        if override == 0:
+            excluded_ids.append(row["ad_id"])
+            continue
         ok = (
             row["decision"] == "accepted"
             and row["status"] == "active"
@@ -74,8 +78,28 @@ def recompute_outliers(
             and (row["last_seen"] or 0) >= cutoff
             and bool(row["group_key"])
         )
+        if override == 1 and not ok:
+            # Ручное включение в статистику: нужна только цена в KZT и группа.
+            ok = (
+                row["decision"] == "accepted"
+                and row["status"] == "active"
+                and row["price"] is not None
+                and row["price"] > 0
+                and row["currency"] in (None, "KZT")
+                and (row["intent"] or "sell") != "exchange"
+                and bool(row["group_key"])
+            )
+            if ok:
+                item_override = True
+            else:
+                excluded_ids.append(row["ad_id"])
+                continue
+        else:
+            item_override = override == 1
         if ok:
-            eligible.append(dict(row))
+            item = dict(row)
+            item["_override"] = item_override
+            eligible.append(item)
         else:
             excluded_ids.append(row["ad_id"])
 
@@ -119,7 +143,10 @@ def recompute_outliers(
 
         z = robust_z(sample, item["price"])
         abs_z = abs(z)
-        if abs_z > cfg.k:
+        if item.get("_override"):
+            # Ручное включение побеждает MAD: флаг выброса виден, но в статистику входит.
+            updates.append((1 if abs_z > cfg.k else 0, z, 1, item["ad_id"]))
+        elif abs_z > cfg.k:
             updates.append((1, z, 0, item["ad_id"]))
             stats["outliers"] += 1
         else:

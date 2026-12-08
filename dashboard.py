@@ -145,6 +145,7 @@ NAV = [
                          ("/gpu/market", "📈", "Рынок"), ("/gpu/all", "📋", "Все объявления"),
                          ("/gpu/settings", "⚙️", "Настройки поиска")]),
     ("📊 Аналитика", [("/analytics", "📈", "Рынок"), ("/analytics/queue", "🗂", "Очередь проверки"),
+                      ("/analytics/excluded", "🚫", "Исключено из статистики"),
                       ("/analytics/quality", "🎯", "Качество данных"), ("/analytics/settings", "⚙", "Настройки сбора")]),
 ]
 
@@ -1074,9 +1075,9 @@ def analytics_overview():
 
     body = (
         f"<div class='grid g4'>"
-        f"{tile('Активных в аналитике', num(active_n), f'в архиве: {num(archived_n)}', hero=True)}"
-        f"{tile('Новых за 24 ч', num(new_24))}"
-        f"{tile('Снято за 24 ч', num(closed_24))}"
+        f"{tile('Активных в аналитике', num(active_n), f'в архиве: {num(archived_n)}', hero=True, href='/analytics/ads?type=active')}"
+        f"{tile('Новых за 24 ч', num(new_24), href='/analytics/ads?type=new')}"
+        f"{tile('Снято за 24 ч', num(closed_24), href='/analytics/ads?type=closed')}"
         f"{tile('Очередь проверки', num(queue_n), 'разобрать →' if queue_n else '', href='/analytics/queue')}"
         f"</div>"
         f"<div class=toolbar style='margin-top:14px'><div class='chips'>{chips}</div></div>"
@@ -1164,6 +1165,14 @@ def analytics_queue():
         FROM review_queue q JOIN ads a ON a.ad_id = q.ad_id
         WHERE q.status='open' ORDER BY q.priority ASC, q.created_at ASC LIMIT 100
         """
+    ).fetchall() if not request.args.get("source") else con.execute(
+        """
+        SELECT q.ad_id, q.source, q.reason, a.title, a.price, a.currency,
+               a.city, a.group_key, a.decision, a.confidence_raw, a.url
+        FROM review_queue q JOIN ads a ON a.ad_id = q.ad_id
+        WHERE q.status='open' AND q.source=? ORDER BY q.priority ASC, q.created_at ASC LIMIT 100
+        """,
+        (request.args.get("source"),),
     ).fetchall()
     con.close()
     if not rows:
@@ -1239,7 +1248,9 @@ def analytics_quality():
             con.close()
         return _analytics_empty("Аналитика: качество данных", "/analytics/quality")
     from analytics.aggregate import audit_metrics
+    from analytics.quality import scan_summary
     metrics = audit_metrics(con)
+    suspicious = scan_summary(con)
     by_decision = con.execute(
         "SELECT decision, COUNT(*) c FROM ads GROUP BY decision ORDER BY c DESC"
     ).fetchall()
@@ -1248,17 +1259,26 @@ def analytics_quality():
     con.close()
     prec = metrics["precision_accepted"]
     false_rej = metrics["false_rejected_rate"]
+    prec_text = f"{prec * 100:.0f}%" if prec is not None else "—"
+    false_text = f"{false_rej * 100:.0f}%" if false_rej is not None else "—"
     tiles = (
         f"<div class='grid g4'>"
-        f"{tile('Точность accepted (аудит)', f'{prec * 100:.0f}%' if prec is not None else '—', f'проверено: {metrics["audit_accepted_total"]}', hero=True)}"
-        f"{tile('Ложные rejected', f'{false_rej * 100:.0f}%' if false_rej is not None else '—', f'проверено: {metrics["audit_rejected_total"]}')}"
-        f"{tile('Открыто в очереди', num(metrics['open_total']), f"disputed: {metrics['open_disputed']}, аудит: {metrics['open_audit']}", href='/analytics/queue')}"
-        f"{tile('Меток всего', num(metrics['labels_total']), f'разобрано disputed: {metrics["disputed_resolved"]}')} "
+        f"{tile('Точность accepted (аудит)', prec_text, 'проверено: ' + num(metrics['audit_accepted_total']), hero=True, href='/analytics/queue?source=audit')}"
+        f"{tile('Ложные rejected', false_text, 'проверено: ' + num(metrics['audit_rejected_total']), href='/analytics/queue?source=audit')}"
+        f"{tile('Открыто в очереди', num(metrics['open_total']), 'disputed: ' + num(metrics['open_disputed']) + ', аудит: ' + num(metrics['open_audit']), href='/analytics/queue')}"
+        f"{tile('Меток всего', num(metrics['labels_total']), 'разобрано disputed: ' + num(metrics['disputed_resolved']), href='/analytics/labels')}"
         f"</div>"
         f"<div class='grid g3' style='margin-top:12px'>"
-        f"{tile('Выбросов цены', num(outliers_n), 'в базе, но не в статистике')}"
-        f"{tile('Исключено из статистики', num(excluded_n), 'договорная, обмен, non-KZT, выбросы')}"
-        f"{tile('Разобрано disputed', num(metrics['disputed_resolved']))}"
+        f"{tile('Выбросов цены', num(outliers_n), 'в базе, но не в статистике', href='/analytics/excluded?reason=outlier')}"
+        f"{tile('Исключено из статистики', num(excluded_n), 'договорная, обмен, non-KZT, выбросы', href='/analytics/excluded')}"
+        f"{tile('Разобрано disputed', num(metrics['disputed_resolved']), href='/analytics/queue?source=disputed')}"
+        f"</div>"
+        f"<div class='grid g3' style='margin-top:12px'>"
+        f"{tile('Подозрительных (патруль)', num(suspicious['suspicious_total']), 'детали ниже', href='/analytics/ads?pattern=brand_mismatch')}"
+        f"{tile('Несовпадение бренда', num(suspicious['brand_mismatch']), href='/analytics/ads?pattern=brand_mismatch')}"
+        f"{tile('Неявные модели GPU', num(suspicious['implicit_gpu']), href='/analytics/ads?pattern=implicit_gpu')}"
+        f"{tile('Лоты без разбора', num(suspicious['lot_unparsed']), href='/analytics/ads?pattern=lot_unparsed')}"
+        f"{tile('Группы /other в статистике', num(suspicious['other_in_stats']), href='/analytics/ads?pattern=other_in_stats')}"
         f"</div>"
     )
     lines = "".join(
@@ -1268,6 +1288,259 @@ def analytics_quality():
         ["Решение", "#Объявлений"], lines.splitlines() or [lines], "Пока пусто")
     return layout("Аналитика: качество данных", "/analytics/quality", body,
                   "Аудит 1–2% accepted/rejected: точность принятых и доля ложных отказов.")
+
+
+EXCLUDED_REASON_SQL = """
+CASE
+  WHEN intent = 'exchange' THEN 'exchange'
+  WHEN currency IS NOT NULL AND currency != 'KZT' THEN 'foreign'
+  WHEN price IS NULL THEN 'unknown_price'
+  WHEN price <= 0 THEN 'free'
+  WHEN price <= 1000 THEN 'symbolic'
+  WHEN price_kind = 'budget' THEN 'budget'
+  WHEN price_outlier = 1 THEN 'outlier'
+  WHEN price_kind = 'negotiable' THEN 'negotiable'
+  WHEN decision IS NULL OR decision != 'accepted' THEN 'not_accepted'
+  ELSE 'other'
+END
+"""
+
+EXCLUDED_REASON_LABELS = {
+    "budget": "Договорная цена",
+    "negotiable": "Торг (цена договорная)",
+    "exchange": "Обмен",
+    "foreign": "Валюта не KZT",
+    "free": "Бесплатно / 0",
+    "symbolic": "Символическая цена",
+    "outlier": "Выброс MAD",
+    "unknown_price": "Нет цены",
+    "not_accepted": "Не принято классификатором",
+    "other": "Прочее",
+}
+
+
+def _safe_next(default: str = "/analytics/excluded") -> str:
+    nxt = request.form.get("next") or request.args.get("next") or default
+    return nxt if nxt.startswith("/analytics") else default
+
+
+def _ad_action_forms(ad_id: str, group_key: str, next_path: str) -> str:
+    quoted = quote(ad_id, safe="")
+    return (
+        f"<form class=inline method=post action='/analytics/ads/{quoted}/include'>"
+        f"<input type=hidden name=next value='{escape(next_path, quote=True)}'>"
+        f"<input name=group value='{escape(group_key or '', quote=True)}' placeholder='группа' style='width:170px'>"
+        f"<button>✅ В статистику</button></form> "
+        f"<form class=inline method=post action='/analytics/ads/{quoted}/exclude'>"
+        f"<input type=hidden name=next value='{escape(next_path, quote=True)}'>"
+        f"<button class=danger>❌ Исключить</button></form>"
+    )
+
+
+def _ads_table(rows, next_path: str, *, show_reason: bool = False) -> str:
+    lines = []
+    for r in rows:
+        title = escape((r["title"] or "")[:70])
+        if r["url"]:
+            title = f"<a href='{escape(r['url'], quote=True)}' target=_blank rel=noopener>{title}</a>"
+        reason_cell = ""
+        if show_reason:
+            label = EXCLUDED_REASON_LABELS.get(r["reason"] or "", r["reason"] or "—")
+            reason_cell = f"<td><span class='pill warn'>{escape(label)}</span></td>"
+        lines.append(
+            f"<tr><td>{title}<div class=muted small>{escape(r['ad_id'])}</div></td>"
+            f"<td class=num>{money(r['price'])}</td>"
+            f"<td>{escape(r['group_key'] or '—')}<div class=muted small>{escape(r['decision'] or '')} · {escape(r['price_kind'] or '')} {escape(r['currency'] or '')}</div></td>"
+            f"<td>{escape(r['city'] or r['region'] or '—')}</td>"
+            f"{reason_cell}"
+            f"<td>{_ad_action_forms(r['ad_id'], r['group_key'] or '', next_path)}</td></tr>"
+        )
+    head_reason = "<th>Причина</th>" if show_reason else ""
+    return (
+        "<div class=table-wrap><table><thead><tr><th>Объявление</th><th class=num>Цена</th>"
+        f"<th>Группа</th><th>Город</th>{head_reason}<th>Действие</th></tr></thead>"
+        f"<tbody>{''.join(lines) or '<tr><td colspan=6 class=muted>Пока пусто</td></tr>'}</tbody></table></div>"
+    )
+
+
+@app.get("/analytics/ads")
+def analytics_ads():
+    con = analytics_connect()
+    if con is None or not table_exists(con, "ads"):
+        if con:
+            con.close()
+        return _analytics_empty("Аналитика: объявления", "/analytics")
+    kind = request.args.get("type", "active")
+    pattern = request.args.get("pattern", "").strip()
+    now = time.time()
+    if pattern:
+        from analytics.quality import scan
+        ids = scan(_ShimConn(con)).get(pattern, {}).get("ids", [])
+        title = f"Объявления: {pattern}"
+        subtitle = f"Патруль качества нашёл {len(ids)} объявлений по этому паттерну."
+        rows = []
+    elif kind == "new":
+        title, subtitle = "Новые за 24 часа", "Появились в аналитике за последние сутки."
+        ids = None
+        rows = con.execute(
+            "SELECT * FROM ads WHERE first_seen>=? ORDER BY first_seen DESC LIMIT 100", (now - 86400,)
+        ).fetchall()
+    elif kind == "closed":
+        title, subtitle = "Снятые за 24 часа", "Закрылись за последние сутки (exit_kind — причина снятия)."
+        ids = None
+        rows = con.execute(
+            "SELECT * FROM ads WHERE closed_at>=? ORDER BY closed_at DESC LIMIT 100", (now - 86400,)
+        ).fetchall()
+    else:
+        title, subtitle = "Активные в статистике", "Приняты классификатором и участвуют в агрегатах."
+        ids = None
+        rows = con.execute(
+            "SELECT * FROM ads WHERE decision='accepted' AND status='active' ORDER BY last_seen DESC LIMIT 100"
+        ).fetchall()
+    if pattern:
+        rows = []
+        for ad_id in ids[:100]:
+            row = con.execute("SELECT * FROM ads WHERE ad_id=?", (ad_id,)).fetchone()
+            if row:
+                rows.append(row)
+    next_path = request.full_path.rstrip("?")
+    body = f"<p><a href='/analytics'>← Рынок</a></p>" + _ads_table(rows, next_path)
+    con.close()
+    return layout(title, "/analytics", body, subtitle)
+
+
+class _ShimConn:
+    def __init__(self, connection):
+        self.connection = connection
+
+
+@app.get("/analytics/excluded")
+def analytics_excluded():
+    con = analytics_connect()
+    if con is None or not table_exists(con, "ads"):
+        if con:
+            con.close()
+        return _analytics_empty("Аналитика: исключено из статистики", "/analytics/excluded")
+    reason = request.args.get("reason", "").strip()
+    cat = request.args.get("cat", "").strip()
+    query = request.args.get("q", "").strip()
+    try:
+        page = max(1, int(request.args.get("page", "1")))
+    except ValueError:
+        page = 1
+    per_page = 50
+
+    counts = {
+        r["reason"]: r["c"]
+        for r in con.execute(
+            f"SELECT {EXCLUDED_REASON_SQL} AS reason, COUNT(*) c FROM ads WHERE in_stats=0 GROUP BY reason"
+        ).fetchall()
+    }
+    chips = "".join(
+        f"<a href='/analytics/excluded?{urlencode({'reason': key, 'cat': cat, 'q': query})}' "
+        f"class='{'on' if key == reason else ''}'>{escape(label)} · {counts.get(key, 0)}</a>"
+        for key, label in EXCLUDED_REASON_LABELS.items()
+    )
+    all_chip = f"<a href='/analytics/excluded?{urlencode({'cat': cat, 'q': query})}' class='{'on' if not reason else ''}'>Все · {sum(counts.values())}</a>"
+
+    where = "in_stats=0"
+    params: list = []
+    if reason in EXCLUDED_REASON_LABELS:
+        where += f" AND ({EXCLUDED_REASON_SQL}) = ?"
+        params.append(reason)
+    if cat:
+        where += " AND group_key LIKE ?"
+        params.append(f"{cat}/%")
+    if query:
+        where += " AND title LIKE ?"
+        params.append(f"%{query}%")
+    rows = con.execute(
+        f"SELECT *, {EXCLUDED_REASON_SQL} AS reason FROM ads WHERE {where} "
+        "ORDER BY last_seen DESC LIMIT ? OFFSET ?",
+        (*params, per_page, (page - 1) * per_page),
+    ).fetchall()
+    total_pages_query = con.execute(
+        f"SELECT COUNT(*) FROM ads WHERE {where}", params
+    ).fetchone()[0]
+    total_pages = max(1, (total_pages_query + per_page - 1) // per_page)
+    con.close()
+
+    pager = ""
+    if total_pages > 1:
+        prev_link = f"<a href='/analytics/excluded?{urlencode({'reason': reason, 'cat': cat, 'q': query, 'page': page - 1})}'>← Назад</a>" if page > 1 else ""
+        next_link = f"<a href='/analytics/excluded?{urlencode({'reason': reason, 'cat': cat, 'q': query, 'page': page + 1})}'>Вперёд →</a>" if page < total_pages else ""
+        pager = f"<p>{prev_link} Страница {page} из {total_pages} {next_link}</p>"
+
+    toolbar = (
+        f"<div class=toolbar><div class='chips'>{all_chip}{chips}</div></div>"
+        f"<div class=toolbar><form class=inline method=get action='/analytics/excluded'>"
+        f"<input type=hidden name=reason value='{escape(reason, quote=True)}'>"
+        f"<input name=cat value='{escape(cat, quote=True)}' placeholder='категория: gpu' style='width:130px'>"
+        f"<input name=q value='{escape(query, quote=True)}' placeholder='поиск по заголовку…' style='width:220px'>"
+        f"<button>Найти</button></form></div>"
+    )
+    next_path = request.full_path.rstrip("?")
+    body = toolbar + _ads_table(rows, next_path, show_reason=True) + pager
+    return layout("Аналитика: исключено из статистики", "/analytics/excluded", body,
+                  "Договорная цена, обмен, non-KZT, выбросы MAD и непринятые классификатором. "
+                  "Хранятся в таблице ads (in_stats=0); включение здесь фиксируется ручным override "
+                  "и не слетит при следующем пересчёте выбросов.")
+
+
+@app.post("/analytics/ads/<path:ad_id>/include")
+def analytics_ad_include(ad_id: str):
+    from analytics.review import resolve
+    from analytics.store import Store
+    group = (request.form.get("group") or "").strip() or None
+    with Store(analytics_path()) as store:
+        resolve(store, ad_id, "accepted", group_key=group, by="dashboard")
+        store.connection.execute(
+            "UPDATE ads SET stats_override=1, in_stats=1 WHERE ad_id=?", (ad_id,)
+        )
+        store.connection.commit()
+    return back(_safe_next(), "Объявление включено в статистику")
+
+
+@app.post("/analytics/ads/<path:ad_id>/exclude")
+def analytics_ad_exclude(ad_id: str):
+    from analytics.review import resolve
+    from analytics.store import Store
+    with Store(analytics_path()) as store:
+        resolve(store, ad_id, "rejected", by="dashboard")
+        store.connection.execute(
+            "UPDATE ads SET stats_override=0, in_stats=0 WHERE ad_id=?", (ad_id,)
+        )
+        store.connection.commit()
+    return back(_safe_next(), "Объявление исключено из статистики")
+
+
+@app.get("/analytics/labels")
+def analytics_labels():
+    con = analytics_connect()
+    if con is None or not table_exists(con, "labels"):
+        if con:
+            con.close()
+        return _analytics_empty("Аналитика: метки админа", "/analytics/quality")
+    rows = con.execute(
+        """
+        SELECT l.*, a.title FROM labels l LEFT JOIN ads a ON a.ad_id = l.ad_id
+        ORDER BY l.created_at DESC LIMIT 100
+        """
+    ).fetchall()
+    con.close()
+    lines = "".join(
+        f"<tr><td>{escape((r['title'] or '')[:60])}<div class=muted small>{escape(r['ad_id'])}</div></td>"
+        f"<td>{escape(r['decision'])}</td><td>{escape(r['group_key'] or '—')}</td>"
+        f"<td>{escape(r['source'])}</td><td>{escape(r['comment'] or '')}</td>"
+        f"<td class=nowrap>{dt(r['created_at'])}</td></tr>" for r in rows
+    ) or "<tr><td colspan=6 class=muted>Меток пока нет</td></tr>"
+    body = (
+        "<div class=table-wrap><table><thead><tr><th>Объявление</th><th>Решение</th>"
+        "<th>Группа</th><th>Источник</th><th>Комментарий</th><th>Когда</th></tr></thead>"
+        f"<tbody>{lines}</tbody></table></div>"
+    )
+    return layout("Аналитика: метки админа", "/analytics/quality", body,
+                  "Решения владельца и аудита — материал для калибровки порогов и обучения модели.")
 
 
 SETTINGS_FIELDS = [
