@@ -14,7 +14,7 @@ import re
 from dataclasses import dataclass, field
 
 CLASSIFIER_VERSION = "rules-v1"
-RULES_VERSION = "2026-12-08.2"
+RULES_VERSION = "2026-12-08.3"
 THRESHOLD_VERSION = "start-1"
 
 DEFAULT_ACCEPT = 0.75
@@ -205,10 +205,25 @@ def _extract_gpu_models(text: str, *, allow_implicit: bool) -> list[tuple[str, s
         found.append((f"arc-{model_code}", ""))
     for r_series, number, suffix in GPU_RADEON_R.findall(text):
         found.append((f"{r_series}-{number}", suffix or ""))
+    # Обратный порядок: «7600 GT» — старая NVIDIA, а не RX 7600.
+    for number, _suffix in re.findall(r"\b(\d{3,4})\s?(gt|gts)\b", text):
+        found.append((f"gt{number}", ""))
     if not found and allow_implicit:
-        for number, suffix in GPU_IMPLICIT.findall(text):
-            brand = "rx" if int(number) >= 5600 else ("gtx" if int(number) < 2000 else "rtx")
-            found.append((f"{brand}{number}", suffix or ""))
+        for match in GPU_IMPLICIT.finditer(text):
+            number, suffix = match.group(1), match.group(2) or ""
+            before = text[max(0, match.start() - 24):match.start()]
+            value = int(number)
+            if re.search(r"\b(gtx|geforce)\b", before):
+                brand = "gtx"
+            elif re.search(r"\b(gt|nvidia)\b", before):
+                brand = "gt"
+            elif "radeon" in before or value >= 5600:
+                brand = "rx"
+            elif value < 2000:
+                brand = "gtx"
+            else:
+                brand = "rtx"
+            found.append((f"{brand}{number}", suffix))
     return found
 
 

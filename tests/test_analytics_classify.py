@@ -199,3 +199,12 @@ def test_real_olx_gpu_and_cpu_descriptions_not_hijacked():
     assert combo.reason == "multiple_items"
 
 
+
+
+def test_old_geforce_7600_gt_is_not_rx7600():
+    # Реальный случай: «Видеокарта MSI GeForce 7600 GT» за 2 000 ₸ попадала в rx7600
+    c = classify("Видиокарта MSI GeForce 7600 GT", None, "videokarty")
+    assert c.group_key == "gpu/gt7600"
+    assert classify("Видеокарта RX 7600 8GB", None, "videokarty").group_key == "gpu/rx7600/8gb"
+    assert classify("Видеокарта GeForce 7600", None, "videokarty").group_key == "gpu/gtx7600"
+    assert classify("Видеокарта 4070 12GB", None, "videokarty").group_key == "gpu/rtx4070/12gb"
