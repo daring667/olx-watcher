@@ -208,3 +208,11 @@ def test_old_geforce_7600_gt_is_not_rx7600():
     assert classify("Видеокарта RX 7600 8GB", None, "videokarty").group_key == "gpu/rx7600/8gb"
     assert classify("Видеокарта GeForce 7600", None, "videokarty").group_key == "gpu/gtx7600"
     assert classify("Видеокарта 4070 12GB", None, "videokarty").group_key == "gpu/rtx4070/12gb"
+
+
+def test_rx_vega_not_rtx2060():
+    # Реальный случай: в описании Vega 64 продавец упомянул RTX2060 как аналог
+    c = classify("Видеокарта RX VEGA 64 8GB Мощная Игровая Видеокарта",
+                 "Radeon RX Vega 64. Производительность RTX2060, аналог 2060", "videokarty")
+    assert c.group_key == "gpu/rx-vega64/8gb"
+    assert c.decision == "accepted"

@@ -51,15 +51,19 @@ def parse_items(description: str | None) -> tuple[list[LineItem], int]:
     skipped = 0
     for line in _split_lines(description):
         match = _PRICE.search(line)
-        if not match or not _PRODUCT_NOUN.search(line):
+        if not match:
             continue
         amount = int(re.sub(r"\D", "", match.group(1)) or 0)
         if amount < _MIN_PRICE:
-            skipped += 1
+            if _PRODUCT_NOUN.search(line):
+                skipped += 1
             continue
         clf = _classify_line(line)
         if clf.decision != "accepted" or not clf.group_key:
-            skipped += 1
+            # Строки вида «i3 12100F цена 45 000» без слова «процессор» проходят
+            # по принятой классификации выше; здесь считаем только товарные строки.
+            if _PRODUCT_NOUN.search(line):
+                skipped += 1
             continue
         key = (clf.group_key, amount)
         if key in seen:

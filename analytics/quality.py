@@ -36,10 +36,25 @@ def _explicit_model_present(group_key: str, text: str) -> bool:
     if not match:
         return True  # прочие группы не проверяем этим паттерном
     brand, rest = match.group(1).rstrip("-"), match.group(2)
-    if re.search(rf"\b{re.escape(brand)}\s?{re.escape(rest)}\b", text):
-        return True
-    if brand in ("gt", "gtx") and re.search(rf"\b{re.escape(rest)}\s?{re.escape(brand)}\b", text):
-        return True  # обратный порядок «7600 GT»
+    digits = re.match(r"\d+", rest)
+    if not digits:
+        return brand in text
+    number = digits.group(0)
+    suffix = rest[len(number):].lstrip("-")
+    candidates = {number}
+    if suffix:
+        candidates.update({f"{number}{suffix}", f"{number} {suffix}", f"{number}-{suffix}"})
+    for candidate in candidates:
+        if re.search(rf"\b{re.escape(brand)}\s?{re.escape(candidate)}\b", text):
+            return True
+        if brand in ("gt", "gtx") and re.search(rf"\b{re.escape(candidate)}\s?{re.escape(brand)}\b", text):
+            return True  # обратный порядок «7600 GT»
+    # «Radeon 5700XT» / «GeForce 7600»: вендор словом, модель числом с суффиксом
+    vendor_word = "radeon" if brand in ("rx", "r9", "r7") else "geforce"
+    if vendor_word in text:
+        for candidate in candidates:
+            if re.search(rf"\b{re.escape(candidate)}\b", text):
+                return True
     return False
 
 

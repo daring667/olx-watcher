@@ -79,6 +79,7 @@ GPU_MODEL = re.compile(
     r"\b(rtx|gtx|rx|radeon|gt)\s?([1-9]\d{2,3})\s?(ti\s?super|super|ti|xtx|xt|gre|m)?\b"
 )
 GPU_ARC = re.compile(r"\barc\s?([ab]\d{3})\b")
+GPU_VEGA = re.compile(r"\bvega\s?(\d{2,3})\b")
 GPU_RADEON_R = re.compile(r"\b(r[579])\s?(\d{3})\s?(x)?\b")
 GPU_IMPLICIT = re.compile(
     r"\b(5090|5080|5070|5060|4090|4080|4070|4060|3090|3080|3070|3060|3050|"
@@ -203,6 +204,8 @@ def _extract_gpu_models(text: str, *, allow_implicit: bool) -> list[tuple[str, s
         found.append((f"{prefix}{number}", suffix or ""))
     for model_code in GPU_ARC.findall(text):
         found.append((f"arc-{model_code}", ""))
+    for vega_number in GPU_VEGA.findall(text):
+        found.append((f"rx-vega{vega_number}", ""))
     for r_series, number, suffix in GPU_RADEON_R.findall(text):
         found.append((f"{r_series}-{number}", suffix or ""))
     # Обратный порядок: «7600 GT» — старая NVIDIA, а не RX 7600.

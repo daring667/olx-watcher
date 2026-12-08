@@ -278,3 +278,17 @@ def test_quality_scan_finds_suspects(tmp_path):
 
         summary = quality.scan_summary(store)
         assert summary["suspicious_total"] >= 3
+
+
+def test_multilot_bare_cpu_lines_without_noun():
+    from analytics import multilots
+    items, skipped = multilots.parse_items(
+        "i3 12100F цена 45 000<br />i5 12400F цена 60 000<br />"
+        "Есть новая материнская плата Gigabyte B760 на DDR5 цена 25 000"
+    )
+    assert [(i.classification.group_key, i.price) for i in items] == [
+        ("cpu/intel-i3-12100f", 45000),
+        ("cpu/intel-i5-12400f", 60000),
+        ("mb/b760", 25000),
+    ]
+    assert skipped == 0
