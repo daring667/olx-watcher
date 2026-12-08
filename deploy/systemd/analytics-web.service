@@ -1,0 +1,24 @@
+[Unit]
+Description=OLX Analytics Web (read-only, subscribers)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User={{RUN_USER}}
+WorkingDirectory={{PROJECT_DIR}}
+# Базы аналитики и watcher (токены/оплаты) недоступны другим пользователям.
+UMask=0077
+Environment=ANALYTICS_WEB_LISTEN=127.0.0.1:5052
+ExecStart={{PROJECT_DIR}}/venv/bin/python analytics_web.py
+Restart=on-failure
+RestartSec=30
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=analytics-web
+
+MemoryHigh=128M
+MemoryMax=256M
+
+[Install]
+WantedBy=multi-user.target

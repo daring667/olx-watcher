@@ -453,6 +453,108 @@ def admin_broadcast():
     return jsonify(queued=len(targets))
 
 
+@app.get("/api/analytics/overview")
+def analytics_overview_api():
+    """Агрегаты рынка для подписчиков (триал/платные/владелец). Только market_daily."""
+    if not feed.is_active(g.user, g.owner_ids):
+        return error("Аналитика доступна на триале и при платной подписке", 403)
+    from dashboard import analytics_path
+    cat = request.args.get("cat", "gpu")
+    period = request.args.get("period", "30")
+    days_map = {"7": 7, "30": 30, "90": 90, "365": 365, "all": None}
+    if cat not in ("gpu", "cpu", "mb", "ram", "storage", "psu", "case", "monitor", "cooling"):
+        cat = "gpu"
+    if period not in days_map:
+        period = "30"
+    days = days_map[period]
+    path = analytics_path()
+    if not path.exists():
+        return jsonify(ready=False, cat=cat, period=period, series=[], groups=[], regions=[])
+    con = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=10)
+    con.row_factory = sqlite3.Row
+    try:
+        sql = ("SELECT day, median_price, active_n, new_n, closed_n, sold_proxy_n "
+               "FROM market_daily WHERE group_key=? AND region=''")
+        params: list = [f"cat:{cat}"]
+        if days:
+            sql += " AND day>=date('now', ?)"
+            params.append(f"-{days} days")
+        series = [dict(r) for r in con.execute(sql + " ORDER BY day", params).fetchall()]
+        latest = con.execute("SELECT MAX(day) FROM market_daily").fetchone()[0]
+        groups, regions = [], []
+        if latest:
+            groups = [dict(r) for r in con.execute(
+                "SELECT group_key, active_n, median_price, mean_price FROM market_daily "
+                "WHERE day=? AND region='' AND group_key LIKE ? ORDER BY active_n DESC LIMIT 30",
+                (latest, f"{cat}/%"),
+            ).fetchall()]
+            regions = [dict(r) for r in con.execute(
+                "SELECT region, active_n, median_price FROM market_daily "
+                "WHERE day=? AND group_key=? AND region != '' ORDER BY active_n DESC LIMIT 20",
+                (latest, f"cat:{cat}"),
+            ).fetchall()]
+    finally:
+        con.close()
+    return jsonify(
+        ready=bool(series), cat=cat, period=period, series=series, groups=groups, regions=regions,
+        totals={
+            "active": series[-1]["active_n"] if series else 0,
+            "new": sum(r["new_n"] for r in series),
+            "closed": sum(r["closed_n"] for r in series),
+            "sold_proxy": sum(r["sold_proxy_n"] for r in series),
+        },
+    )
+
+
+@app.get("/api/analytics/queue")
+def analytics_queue_api():
+    """Админ-блок Mini App: открытая очередь проверки."""
+    require_owner()
+    from analytics.review import list_queue
+    from analytics.store import Store
+    from dashboard import analytics_path
+    with Store(analytics_path()) as store:
+        items = list_queue(store, limit=50)
+    return jsonify(items=items)
+
+
+@app.post("/api/analytics/queue/<ad_id>/accept")
+def analytics_queue_accept_api(ad_id: str):
+    require_owner()
+    from analytics.review import resolve
+    from analytics.store import Store
+    from dashboard import analytics_path
+    data = body()
+    with Store(analytics_path()) as store:
+        result = resolve(store, ad_id, "accepted", group_key=data.get("group"),
+                         tags=data.get("tags") or (), comment=data.get("comment"), by="miniapp")
+    return jsonify(result)
+
+
+@app.post("/api/analytics/queue/<ad_id>/reject")
+def analytics_queue_reject_api(ad_id: str):
+    require_owner()
+    from analytics.review import resolve
+    from analytics.store import Store
+    from dashboard import analytics_path
+    data = body()
+    with Store(analytics_path()) as store:
+        result = resolve(store, ad_id, "rejected", tags=data.get("tags") or (),
+                         comment=data.get("comment"), by="miniapp")
+    return jsonify(result)
+
+
+@app.post("/api/analytics/queue/<ad_id>/skip")
+def analytics_queue_skip_api(ad_id: str):
+    require_owner()
+    from analytics.review import skip as review_skip
+    from analytics.store import Store
+    from dashboard import analytics_path
+    with Store(analytics_path()) as store:
+        ok = review_skip(store, ad_id)
+    return jsonify(skipped=ok)
+
+
 if __name__ == "__main__":
     from waitress import serve
 

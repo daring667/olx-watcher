@@ -123,6 +123,10 @@ nav button .dot { position: absolute; margin-left: 22px; margin-top: -2px; min-w
 .paytext { white-space: pre-wrap; margin-top: 10px; }
 .chip { display: inline-block; border: 0; border-radius: 99px; padding: 5px 11px; margin: 0 6px 6px 0; font-size: 13px;
   background: color-mix(in srgb, var(--accent) 12%, transparent); color: var(--accent); cursor: pointer; }
+.chip.on { background: var(--accent); color: #fff; }
+.grid { display: grid; grid-template-columns: repeat(2, 1fr); gap: 8px; }
+.stat b { display: block; font-size: 20px; }
+.row.gap { gap: 8px; flex-wrap: wrap; }
 .excl { margin-top: 6px; font-size: 13px; color: var(--hint); }
 details summary { cursor: pointer; font-weight: 600; list-style: none; }
 details summary::after { content: " ›"; color: var(--hint); }
@@ -137,7 +141,7 @@ details[open] summary::after { content: " ⌄"; }
 <script>
 "use strict";
 const tg = window.Telegram && window.Telegram.WebApp;
-const S = { tab: "searches", me: null, stack: [], addMode: "builder", userPage: 0, userQuery: "" };
+const S = { tab: "searches", me: null, stack: [], addMode: "builder", userPage: 0, userQuery: "", analyticsCat: "gpu", analyticsPeriod: "30" };
 const DAY = 86400;
 
 // --- Утилиты ---------------------------------------------------------------
@@ -208,12 +212,15 @@ const TABS = [
   { id: "searches", icon: "🔎", label: "Поиски" },
   { id: "feed", icon: "📰", label: "Лента" },
   { id: "favorites", icon: "⭐", label: "Избранное" },
+  { id: "analytics", icon: "📈", label: "Аналитика", paid: true },
   { id: "profile", icon: "👤", label: "Профиль" },
   { id: "admin", icon: "👑", label: "Админ", owner: true },
 ];
 function renderTabs() {
   const nav = document.getElementById("tabs");
-  nav.replaceChildren(...TABS.filter(t => !t.owner || (S.me && S.me.access.owner)).map(t =>
+  nav.replaceChildren(...TABS.filter(t =>
+    (!t.owner || (S.me && S.me.access.owner)) &&
+    (!t.paid || (S.me && S.me.access.active))).map(t =>
     h("button", { class: S.tab === t.id && !S.stack.length ? "on" : "", onclick: () => { tap(); go(t.id); } },
       h("span", { class: "i" }, t.icon), t.label)));
 }
@@ -246,7 +253,7 @@ async function render() {
   const screen = S.stack[S.stack.length - 1];
   try {
     if (screen) return await screen();
-    return await ({ searches, feed, favorites, profile, admin })[S.tab]();
+    return await ({ searches, feed, favorites, analytics, profile, admin })[S.tab]();
   } catch (e) {
     setView(h("div", { class: "empty" }, h("div", { class: "icon" }, "⚠️"), h("b", {}, "Не удалось загрузить"), e.message,
       h("div", { style: "margin-top:14px" }, h("button", { class: "btn small", onclick: render }, "Повторить"))));
@@ -668,6 +675,59 @@ async function profile() {
 }
 
 // --- Админка ----------------------------------------------------------------
+// --- Аналитика (агрегаты рынка; у владельца — очередь проверки) ---------------
+async function analytics() {
+  const cats = [["gpu", "Видеокарты"], ["cpu", "Процессоры"], ["mb", "Платы"], ["ram", "Память"],
+    ["storage", "Накопители"], ["psu", "БП"], ["case", "Корпуса"], ["monitor", "Мониторы"], ["cooling", "Охлаждение"]];
+  const periods = [["7", "7 дн."], ["30", "30 дн."], ["90", "90 дн."], ["365", "Год"], ["all", "Всё время"]];
+  const data = await api("analytics/overview?cat=" + encodeURIComponent(S.analyticsCat) +
+    "&period=" + encodeURIComponent(S.analyticsPeriod));
+  const owner = S.me && S.me.access.owner;
+  let queueBox = null;
+  if (owner) {
+    const q = await api("analytics/queue");
+    const items = q.items || [];
+    const decide = async (path, payload) => {
+      await run(api(path, { method: "POST", body: payload }), "Готово");
+      render();
+    };
+    queueBox = h("section", {},
+      h("h2", {}, "🗂 Очередь проверки (" + items.length + ")"),
+      ...(items.length ? items.map(it => h("div", { class: "card" },
+        h("div", {}, it.title || it.ad_id),
+        h("div", { class: "muted" }, it.source + " · " + it.reason + " · " + (it.group_key || "без группы") +
+          " · " + (it.price != null ? it.price.toLocaleString("ru-RU") + " ₸" : "—")),
+        h("div", { class: "row gap" },
+          h("button", { class: "btn small", onclick: () => decide("analytics/queue/" + it.ad_id + "/accept", {}) }, "✅ В аналитику"),
+          h("button", { class: "btn small danger", onclick: () => decide("analytics/queue/" + it.ad_id + "/reject", {}) }, "❌ Не в аналитику"),
+          h("button", { class: "btn small ghost", onclick: () => decide("analytics/queue/" + it.ad_id + "/skip", {}) }, "Пропустить"),
+        ))) : [h("span", { class: "muted" }, "Очередь пуста")]));
+  }
+  const t = data.totals || {};
+  setView(
+    h("h1", {}, "📈 Аналитика рынка"),
+    h("div", { class: "chips" }, ...cats.map(([id, name]) =>
+      h("button", { class: "chip" + (S.analyticsCat === id ? " on" : ""), onclick: () => { S.analyticsCat = id; render(); } }, name))),
+    h("div", { class: "chips" }, ...periods.map(([id, name]) =>
+      h("button", { class: "chip" + (S.analyticsPeriod === id ? " on" : ""), onclick: () => { S.analyticsPeriod = id; render(); } }, name))),
+    h("div", { class: "grid" },
+      h("div", { class: "card stat" }, h("b", {}, String(t.active ?? "—")), h("span", {}, "Активных")),
+      h("div", { class: "card stat" }, h("b", {}, String(t.new ?? "—")), h("span", {}, "Новых за период")),
+      h("div", { class: "card stat" }, h("b", {}, String(t.closed ?? "—")), h("span", {}, "Снято за период")),
+      h("div", { class: "card stat" }, h("b", {}, String(t.sold_proxy ?? "—")), h("span", {}, "Оценка продаж (proxy)"))),
+    h("h2", {}, "Группы"),
+    h("div", { class: "card" }, ...(data.groups || []).length ? data.groups.map(g =>
+      h("div", { class: "row" }, h("span", {}, g.group_key),
+        h("span", { class: "muted" }, g.active_n + " активных · медиана " + money(g.median_price)))) : [h("span", { class: "muted" }, "Пока пусто")]),
+    h("h2", {}, "Регионы"),
+    h("div", { class: "card" }, ...(data.regions || []).length ? data.regions.map(r =>
+      h("div", { class: "row" }, h("span", {}, r.region),
+        h("span", { class: "muted" }, r.active_n + " активных · медиана " + money(r.median_price)))) : [h("span", { class: "muted" }, "Пока пусто")]),
+    queueBox,
+    h("p", { class: "muted small" }, "Только агрегаты рынка. «Оценка продаж» — прокси по раннему снятию, не факт сделки."),
+  );
+}
+
 async function admin() {
   loading();
   const { stats: s, pending, broadcast_targets } = await api("admin/stats");

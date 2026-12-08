@@ -160,6 +160,22 @@ CREATE TABLE IF NOT EXISTS archived_ids (
     ad_id       TEXT PRIMARY KEY,
     archived_at REAL NOT NULL
 );
+
+-- Этап 5: ручные разрешения на аналитику поверх подписки бота.
+-- Основной источник прав — watcher.sqlite3 (users.paid_until, триал и платные),
+-- эта таблица нужна для ручной выдачи/отзыва без изменения подписки.
+CREATE TABLE IF NOT EXISTS entitlements (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    chat_id    TEXT NOT NULL,
+    feature    TEXT NOT NULL DEFAULT 'analytics',
+    source     TEXT NOT NULL,                -- subscription | manual | trial | owner
+    expires_at REAL,
+    revoked_at REAL,
+    created_at REAL NOT NULL,
+    created_by TEXT
+);
+
+CREATE INDEX IF NOT EXISTS entitlements_chat ON entitlements(chat_id, feature, expires_at);
 """
 
 # Колонки, добавленные после первого запуска. SQLite не умеет

@@ -35,7 +35,7 @@ REPO_URL=https://github.com/daring667/olx-watcher
 BRANCH=main
 # Новый unit может быть ещё не установлен — деплой перезапускает только
 # существующие, чтобы первый запуск аналитики не ломал обновление.
-UNITS=(olx-watcher olx-dashboard olx-miniapp olx-mail olx-analytics)
+UNITS=(olx-watcher olx-dashboard olx-miniapp olx-mail olx-analytics analytics-web)
 HEALTH_URL=http://127.0.0.1:5051/health
 DASHBOARD_URL=http://127.0.0.1:5050/
 LOCK_FILE=/run/olx-deploy.lock

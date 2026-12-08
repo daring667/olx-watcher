@@ -227,3 +227,21 @@ journalctl -u olx-analytics -n 50 --no-pager
 архивация — не чаще раза в сутки. `olx-backup` копирует Live ежечасно,
 а архив — раз в сутки.
 
+
+## Подписчикам: веб и Mini App (этап 5)
+
+Код: `analytics_web.py`, `analytics/entitlements.py`, эндпоинты `/api/analytics/*`
+в `miniapp.py`, вкладка «📈 Аналитика» в `webapp/index.html`.
+
+- **Права**: серверная проверка на каждом запросе — владелец, ручная запись в
+  `entitlements` (feature=`analytics`), иначе действующий `users.paid_until`
+  в `watcher.sqlite3` (триал и платные; заблокированные не проходят).
+- **Веб**: отдельное read-only приложение на `127.0.0.1:5052` (`analytics-web.service`),
+  вход Telegram Login Widget (подпись и `auth_date` ≤ 24 ч проверяются на сервере),
+  подписанная HttpOnly-сессия, rate limit по IP/пользователю, кэш агрегатов 60 с,
+  security headers. Показываются только агрегаты `market_daily`.
+- **Mini App**: вкладка видна при активном доступе; у владельца там же —
+  админ-блок очереди проверки (accept/reject/skip).
+- **Включение веба наружу**: задать `ANALYTICS_BOT_USERNAME` (или
+  `TELEGRAM_BOT_USERNAME`) в `.env`, привязать домен в BotFather и выставить
+  `analytics-web` через Tailscale Funnel отдельным путём.
