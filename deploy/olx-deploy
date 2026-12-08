@@ -1,0 +1,177 @@
+#!/usr/bin/env bash
+#
+# /usr/local/sbin/olx-deploy — безопасный деплой «Радара объявлений».
+#
+# Устанавливается один раз от root:
+#   install -o root -g root -m 0755 deploy/olx-deploy /usr/local/sbin/olx-deploy
+#
+# Запускается только так:
+#   sudo /usr/local/sbin/olx-deploy
+#
+# Свойства безопасности:
+#   * файл принадлежит root:root, каталог /usr/local/sbin не доступен darling на запись;
+#   * аргументы запрещены, никаких подстановок из командной строки;
+#   * код обновляется только через git pull под пользователем bots;
+#   * root выполняет только фиксированный список systemctl/curl;
+#   * из каталогов, доступных darling на запись, не читается ничего исполняемого.
+#
+# Что делает:
+#   0. проверяет окружение и отсутствие локальных правок;
+#   1. снимает согласованный бэкап SQLite (локально, без Telegram/rclone);
+#   2. делает fast-forward на origin/main;
+#   3. запускает тесты под bots;
+#   4. перезапускает фиксированный список сервисов и проверяет /health;
+#   5. при любой ошибке после обновления откатывается на предыдущий commit.
+#
+set -euo pipefail
+
+export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+export LC_ALL=C.UTF-8
+umask 022
+
+PROJECT_DIR=/home/bots/olx
+RUN_USER=bots
+REPO_URL=https://github.com/daring667/olx-watcher
+BRANCH=main
+UNITS=(olx-watcher olx-dashboard olx-miniapp olx-mail)
+HEALTH_URL=http://127.0.0.1:5051/health
+DASHBOARD_URL=http://127.0.0.1:5050/
+LOCK_FILE=/run/olx-deploy.lock
+
+log()  { printf '%s %s\n' "$(date -Is)" "$*"; }
+die()  { log "ОШИБКА: $*"; exit 1; }
+
+# Все сообщения — в journal и на терминал.
+exec > >(logger -s -t olx-deploy) 2>&1
+
+[ "$(id -u)" -eq 0 ] || die "запускать через sudo: sudo /usr/local/sbin/olx-deploy"
+[ "$#" -eq 0 ] || die "аргументы запрещены"
+
+# Один деплой одновременно.
+exec 9>"$LOCK_FILE"
+flock -n 9 || die "деплой уже выполняется"
+
+CALLER="${SUDO_USER:-}"
+[ -n "$CALLER" ] || die "не удалось определить пользователя, вызвавшего sudo"
+[ "$CALLER" != "root" ] || die "запускать от обычного пользователя через sudo"
+
+cd "$PROJECT_DIR"
+
+as_bots() {
+    runuser -u "$RUN_USER" -- env HOME="/home/$RUN_USER" "$@"
+}
+
+# --- 0. Проверки -----------------------------------------------------------
+[ -d "$PROJECT_DIR" ] || die "нет каталога $PROJECT_DIR"
+[ -x "$PROJECT_DIR/venv/bin/python" ] || die "нет venv: $PROJECT_DIR/venv/bin/python"
+
+[ "$(stat -c '%U' "$PROJECT_DIR")" = "$RUN_USER" ] \
+    || die "$PROJECT_DIR должен принадлежать $RUN_USER"
+
+# Ни один каталог в цепочке до проекта не должен быть доступен darling на запись.
+path="$PROJECT_DIR"
+while [ "$path" != "/" ]; do
+    if runuser -u "$CALLER" -- test -w "$path"; then
+        die "$path доступен на запись пользователю $CALLER"
+    fi
+    path="$(dirname "$path")"
+done
+
+remote="$(as_bots git -C "$PROJECT_DIR" remote get-url origin)" \
+    || die "не удалось прочитать origin"
+case "$remote" in
+    "$REPO_URL"|"$REPO_URL.git") ;;
+    *) die "неожиданный origin: $remote" ;;
+esac
+
+current_branch="$(as_bots git -C "$PROJECT_DIR" rev-parse --abbrev-ref HEAD)" \
+    || die "не удалось определить ветку"
+[ "$current_branch" = "$BRANCH" ] || die "ожидалась ветка $BRANCH, сейчас $current_branch"
+
+if [ -n "$(as_bots git -C "$PROJECT_DIR" status --porcelain --untracked-files=no)" ]; then
+    die "в $PROJECT_DIR есть локальные правки; деплой остановлен"
+fi
+
+PREV="$(as_bots git -C "$PROJECT_DIR" rev-parse HEAD)" || die "не удалось прочитать HEAD"
+log "Текущий commit: $PREV"
+
+rollback() {
+    log "Откат на $PREV"
+    as_bots git -C "$PROJECT_DIR" reset --hard "$PREV" || log "git reset не удался"
+    systemctl restart "${UNITS[@]}" || log "перезапуск после отката не удался"
+    sleep 3
+    for unit in "${UNITS[@]}"; do
+        systemctl is-active --quiet "$unit" || log "после отката $unit не active"
+    done
+}
+
+restart_units() {
+    log "Перезапуск: ${UNITS[*]}"
+    systemctl restart "${UNITS[@]}"
+    sleep 3
+    for unit in "${UNITS[@]}"; do
+        systemctl is-active --quiet "$unit" || die "сервис $unit не active"
+    done
+}
+
+smoke() {
+    local attempt
+    for attempt in 1 2 3 4 5 6 7 8 9 10; do
+        if curl -fsS -m 3 "$HEALTH_URL" >/dev/null 2>&1; then
+            break
+        fi
+        [ "$attempt" -lt 10 ] || die "приложение не ответило на $HEALTH_URL"
+        sleep 2
+    done
+    for attempt in 1 2 3 4 5; do
+        if curl -fsS -m 5 -o /dev/null "$DASHBOARD_URL" 2>/dev/null; then
+            return 0
+        fi
+        [ "$attempt" -lt 5 ] || die "панель не ответила на $DASHBOARD_URL"
+        sleep 2
+    done
+}
+
+# --- 1. Бэкап базы ---------------------------------------------------------
+log "Бэкап базы перед деплоем"
+as_bots env BACKUP_TO_TELEGRAM=0 BACKUP_RCLONE_REMOTE= \
+    "$PROJECT_DIR/venv/bin/python" "$PROJECT_DIR/deploy/backup.py" \
+    || die "бэкап базы не удался"
+
+# --- 2. Обновление кода ----------------------------------------------------
+log "git fetch origin $BRANCH"
+as_bots git -C "$PROJECT_DIR" fetch --prune origin "$BRANCH" \
+    || die "git fetch не удался"
+
+NEW="$(as_bots git -C "$PROJECT_DIR" rev-parse "origin/$BRANCH")" \
+    || die "не удалось прочитать origin/$BRANCH"
+
+if [ "$NEW" = "$PREV" ]; then
+    log "Код уже актуален ($PREV), перезапуск не требуется"
+    exit 0
+fi
+
+log "Обновление $PREV -> $NEW"
+if ! as_bots git -C "$PROJECT_DIR" merge --ff-only "origin/$BRANCH"; then
+    die "невозможен fast-forward; локальная ветка разошлась с origin/$BRANCH"
+fi
+
+# --- 3. Тесты --------------------------------------------------------------
+log "Тесты"
+if ! as_bots "$PROJECT_DIR/venv/bin/python" -m pytest -q; then
+    rollback
+    die "тесты не прошли; выполнен откат"
+fi
+
+# --- 4. Перезапуск и проверка ---------------------------------------------
+if ! restart_units; then
+    rollback
+    die "сервисы не поднялись; выполнен откат"
+fi
+
+if ! smoke; then
+    rollback
+    die "smoke-тест не прошёл; выполнен откат"
+fi
+
+log "Деплой успешен: $PREV -> $NEW"

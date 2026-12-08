@@ -1,0 +1,10 @@
+# Временное правило для первого деплоя аналитики.
+# Устанавливается root-ом, проверяется visudo и удаляется сразу после деплоя.
+#
+#   tmp="$(mktemp)"
+#   install -o root -g root -m 0440 deploy/olx-deploy.sudoers "$tmp"
+#   visudo -cf "$tmp" && install -o root -g root -m 0440 "$tmp" /etc/sudoers.d/olx-deploy
+#   rm -f "$tmp"
+#
+# Разрешён ровно один путь без аргументов. Никаких SETENV, оболочек и подстановок.
+darling ALL=(root) NOPASSWD: /usr/local/sbin/olx-deploy
