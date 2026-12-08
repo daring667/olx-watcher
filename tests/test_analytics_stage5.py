@@ -37,6 +37,7 @@ def login_params(user_id, *, age=0, token=TOKEN, **extra):
 def web(tmp_path, monkeypatch):
     monkeypatch.setenv("TELEGRAM_BOT_TOKEN", TOKEN)
     monkeypatch.setenv("TELEGRAM_BOT_USERNAME", "testbot")
+    monkeypatch.setenv("ANALYTICS_BOT_USERNAME", "testbot")
     monkeypatch.setenv("TELEGRAM_CHAT_ID", str(OWNER_ID))
     monkeypatch.delenv("ANALYTICS_WEB_SECRET", raising=False)
 
